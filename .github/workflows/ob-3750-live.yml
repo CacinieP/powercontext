@@ -1,0 +1,302 @@
+name: PowerContext PR 3750 live model and Chromium
+on:
+  push:
+    branches: [qa/ob-3750-live]
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Chinese FastEmbed, SQLite, Uvicorn and Chromium
+    if: >-
+      github.repository == 'CacinieP/powercontext' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/qa/ob-3750-live'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      PR_HEAD: 06b9fd9e9443e4d76bba048e21cca4a45606054a
+      HF_ENDPOINT: https://huggingface.co
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ env.PR_HEAD }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Install locked dependencies and Chromium
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$PR_HEAD"
+          git rev-parse HEAD
+          uv sync --frozen --no-dev --extra server --extra cli --extra knowledge-base --extra knowledge-base-formats --group knowledge-base-tests
+          .venv/bin/python -m playwright install chromium
+          mkdir -m 700 "$RUNNER_TEMP/pc3750"
+          {
+            echo "POWERCONTEXT_HOME=$RUNNER_TEMP/pc3750/home"
+            echo "POWERCONTEXT_KB_DATA_DIR=$RUNNER_TEMP/pc3750/data"
+            echo "HF_HOME=$RUNNER_TEMP/pc3750/hf"
+          } >> "$GITHUB_ENV"
+      - name: Resolve the PR's pinned Qdrant snapshot and run real ONNX inference
+        timeout-minutes: 12
+        env:
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          HF_HUB_ETAG_TIMEOUT: '45'
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/plugins/knowledge-base:$PWD/src" .venv/bin/python -u - <<'PY'
+          import asyncio, hashlib, math, os, time
+          from importlib.metadata import version
+          from pathlib import Path
+          from pc_knowledge_base.embedding import Embedding
+
+          assert __debug__ and not os.getenv("HF_TOKEN") and not os.getenv("HUGGING_FACE_HUB_TOKEN")
+          assert "POWERCONTEXT_KB_MODEL" not in os.environ
+          cache = Path(os.environ["POWERCONTEXT_KB_DATA_DIR"]) / "models"
+          cache.mkdir(parents=True)
+          model = Embedding("BAAI/bge-small-zh-v1.5", str(cache))
+          assert model.revision == "46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59"
+          assert model.dimension == 512
+          print("FastEmbed", version("fastembed"), "ONNX Runtime", version("onnxruntime"))
+          print("Repository loader: Qdrant/bge-small-zh-v1.5 at", model.revision)
+          for attempt in range(1, 4):
+              try:
+                  vectors = asyncio.run(model.embed(["数据库备份", "草莓蛋糕"], query=True))
+                  break
+              except Exception as exc:
+                  print("Official model inference attempt", attempt, "failed:", type(exc).__name__)
+                  if attempt == 3:
+                      raise SystemExit("The PR's pinned Chinese model could not download or run. No fallback was used.") from None
+                  time.sleep(5 * attempt)
+          assert len(vectors) == 2 and vectors[0] != vectors[1]
+          assert all(len(v) == 512 and all(map(math.isfinite, v)) and any(v) for v in vectors)
+          snapshot = cache / "models--Qdrant--bge-small-zh-v1.5" / "snapshots" / model.revision
+          with (snapshot / "model_optimized.onnx").open("rb") as f:
+              print("Loaded 512-dimensional vectors. ONNX SHA256", hashlib.file_digest(f, "sha256").hexdigest())
+          PY
+      - name: Exercise the unmodified plugin against the offline model and browser
+        timeout-minutes: 12
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/pc3750/live.py" <<'PY'
+          import asyncio, hashlib, math, os, secrets, shutil, socket, sqlite3, struct
+          from importlib.metadata import version
+          from pathlib import Path
+          from urllib.parse import urlencode
+
+          import httpx
+          import uvicorn
+          from playwright.async_api import async_playwright, expect
+          from powercontext.server.factory import create_server_app
+          from powercontext.server.settings import ServerSettings
+
+          ROOT = Path(__file__).resolve().parent
+          PLUGIN = Path.cwd() / "plugins" / "knowledge-base"
+          DASH = "/dashboard/plugins/knowledge-base"
+          API = "/v1/plugins/knowledge-base/api"
+          MODES = ("fts", "vector", "hybrid")
+          QUERY = "数据库备份"
+          DOCS = {"backup.md": "数据库备份使用离线快照。定期演练数据库备份和恢复，核对数据是否完整。",
+                  "cake.md": "草莓蛋糕的做法。将鸡蛋和白砂糖打发，拌入面粉，再放入烤箱烘焙。"}
+
+          async def populate(base, token):
+              async with httpx.AsyncClient(base_url=base, headers={"Authorization": "Bearer " + token},
+                                           timeout=180, trust_env=False) as client:
+                  async def request(method, path, **options):
+                      response = await client.request(method, API + path, **options)
+                      assert response.is_success, (method, path, response.status_code)
+                      return response.json()
+
+                  assert (await client.get("/health/ready")).status_code == 200
+                  space = (await request("GET", "/me/default-space"))["space_scope_id"]
+                  scope = (await request("POST", "/knowledge-bases", json={
+                      "title": "检索演练", "space_scope_id": space, "idempotency_key": "live"}))["scope_id"]
+                  for name, text in DOCS.items():
+                      receipt = await request("POST", f"/scopes/{scope}/uploads",
+                                              params={"relative_path": name, "idempotency_key": name},
+                                              headers={"Content-Type":"application/octet-stream"}, content=text.encode())
+                      async with asyncio.timeout(150):
+                          while True:
+                              entry = await request("GET", f"/scopes/{scope}/imports/" + receipt["request_id"])
+                              if entry["state"] in {"completed", "failed"}:
+                                  break
+                              await asyncio.sleep(0.25)
+                      assert entry["state"] == "completed" and entry["published_revision"] == 1, (name, entry["state"])
+                      print("Published", name, "v1, via HTTP upload and the plugin worker")
+              (db,) = ROOT.rglob("knowledge-base.sqlite3")
+              connection = sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)
+              try:
+                  rows = connection.execute(
+                      "SELECT embedding FROM pc_knowledge_base_chunks WHERE scope_id = ?", (scope,)).fetchall()
+              finally:
+                  connection.close()
+              assert len(rows) == 2 and rows[0] != rows[1]
+              for blob, in rows:
+                  v = struct.unpack("<512f", blob)
+                  assert all(map(math.isfinite, v)) and any(v)
+              print("SQLite: two distinct finite 512d embeddings. OpenDAL", version("opendal"))
+              return space, scope
+
+          async def browser_check(browser, base, token, space, scope):
+              context = await browser.new_context(viewport={"width":1600, "height":1100}, reduced_motion="reduce")
+              await context.add_cookies([{"name":"powercontext_dashboard_token", "url":base, "value":token}])
+              page = await context.new_page()
+              page.set_default_timeout(30000)
+              errors = []
+              page.on("pageerror", lambda error: errors.append(type(error).__name__))
+              endpoint = base + DASH + "/api/retrieve"
+              responses = asyncio.Queue()
+              sent, injected = [], []
+              fail_vector = False
+
+              async def intercept(route):
+                  nonlocal fail_vector
+                  req = route.request
+                  if req.url == endpoint and req.method == "POST":
+                      mode = req.post_data_json["mode"]
+                      sent.append(mode)
+                      if fail_vector and mode == "vector":
+                          fail_vector = False
+                          injected.append(mode)
+                          await route.fulfill(status=503, json={"error":{"message":"temporary synthetic 503"}})
+                          return
+                  await route.continue_()
+
+              def collect(response):
+                  if response.url == endpoint and response.request.method == "POST":
+                      responses.put_nowait(response)
+
+              await page.route(endpoint, intercept)
+              page.on("response", collect)
+              page_response = await page.goto(base + DASH + "?" + urlencode({"scope":scope}))
+              assert page_response.status == 200
+              frame = page.frame_locator("iframe")
+              await expect(frame.get_by_role("button", name="切换知识库")).to_contain_text("检索演练", timeout=30000)
+              await frame.get_by_role("tab", name="检索测试", exact=True).click()
+              await frame.get_by_role("textbox", name="检索问题").fill(QUERY)
+              compare = frame.get_by_role("button", name="对比三种方式", exact=True)
+              columns = frame.locator(".compare-column")
+              cards = frame.locator(".compare-hit-card")
+              retry = frame.get_by_role("button", name="重试向量检索", exact=True)
+
+              async def results(expected, limit=5):
+                  hits = {}
+                  for _ in expected:
+                      response = await asyncio.wait_for(responses.get(), timeout=120)
+                      payload = response.request.post_data_json
+                      mode = payload["mode"]
+                      assert mode in expected and mode not in hits
+                      assert payload == {"mode":mode, "space_scope_id":space, "scope_ids":[scope],
+                                         "query":QUERY, "limit":limit}
+                      assert response.status == expected[mode], (mode, response.status)
+                      hits[mode] = (await response.json())["hits"] if response.status == 200 else []
+                      if response.status == 200:
+                          assert 1 <= len(hits[mode]) <= limit
+                          first = hits[mode][0]
+                          assert first["relative_path"] == "backup.md" and first["document"]["revision"] == 1
+                          assert "离线快照" in first["text"]
+                      print("Chromium POST", mode, response.status, "hits", len(hits[mode]))
+                  return hits
+
+              await compare.click()
+              full = await results({mode:200 for mode in MODES})
+              assert sorted(sent) == sorted(MODES) and not injected
+              await expect(columns).to_have_count(3)
+              first_keys = set()
+              for index, mode in enumerate(MODES):
+                  column = columns.nth(index)
+                  await expect(column).to_contain_text("(" + mode + ")")
+                  visible = column.locator(".compare-hit-card")
+                  await expect(visible).to_have_count(len(full[mode]), timeout=15000)
+                  await expect(visible.first).to_contain_text("3 种模式均命中")
+                  await expect(visible.first).to_contain_text("离线快照")
+                  hit = full[mode][0]
+                  first_keys.add((hit["scope_id"], hit["document"]["artifact_id"], hit["document"]["revision"], hit["chunk_id"]))
+              assert len(first_keys) == 1
+              print("All three columns rendered the same top revision and chunk with the three-mode badge.")
+
+              # Keep a normal search on screen as well: an access denial must clear both result sets.
+              await frame.get_by_role("button", name="检索", exact=True).click()
+              single = await results({"hybrid":200}, limit=10)
+              single_summary = frame.get_by_text(f"找到 {len(single['hybrid'])} 个相关分块", exact=True)
+              await expect(single_summary).to_be_visible()
+              fail_vector = True
+              await compare.click()
+              partial = await results({"fts":200, "vector":503, "hybrid":200})
+              assert injected == ["vector"] and not fail_vector
+              await expect(retry).to_be_visible()
+              await expect(frame.get_by_text("部分检索模式失败", exact=False)).to_be_visible()
+              for idx, mode in enumerate(MODES):
+                  await expect(columns.nth(idx).locator(".compare-hit-card")).to_have_count(len(partial[mode]))
+              await expect(columns.nth(0)).to_contain_text("离线快照")
+              await expect(columns.nth(2)).to_contain_text("离线快照")
+              await expect(single_summary).to_be_visible()
+              assert len(sent) == 7 and sorted(sent[-3:]) == sorted(MODES)
+              print("Injected one vector 503. FTS, hybrid and ordinary search results stayed visible.")
+
+              await context.clear_cookies()
+              await retry.click()
+              await results({"vector":401})
+              denied = "无权访问当前检索范围，已清除旧的检索结果。"
+              await expect(frame.get_by_text(denied, exact=True)).to_be_visible()
+              await expect(frame.get_by_text("401", exact=False).first).to_be_visible()
+              for locator in (frame.locator(".compare-grid"), cards, retry, single_summary,
+                              frame.get_by_text("离线快照", exact=False), frame.get_by_text("草莓蛋糕", exact=False)):
+                  await expect(locator).to_have_count(0)
+              assert len(sent) == 8 and sent[-1] == "vector" and responses.empty()
+              assert injected == ["vector"] and not errors, errors
+              print("PASS Chromium", browser.version, "real Dashboard 401 after cookie removal, vector-only retry,",
+                    "comparison columns, retry control and previous ordinary results cleared")
+              await context.close()
+
+          async def main():
+              assert __debug__ and os.environ["HF_HUB_OFFLINE"] == "1" and "POWERCONTEXT_KB_MODEL" not in os.environ
+              installed = ROOT / "plugins" / "knowledge-base"
+              shutil.copytree(PLUGIN, installed, ignore=shutil.ignore_patterns("frontend", "node_modules", "__pycache__"))
+              for path in ("plugin.py", "pc_knowledge_base/embedding.py", "ui/app.js"):
+                  assert (installed / path).read_bytes() == (PLUGIN / path).read_bytes()
+              token = secrets.token_urlsafe(36)
+              settings = ServerSettings(
+                  workspace=ROOT, plugins_dir=ROOT / "plugins",
+                  database={"kind":"sqlite", "url":f"sqlite+aiosqlite:///{ROOT/'test.db'}"},
+                  runtime={"artifact_processing_families":[]}, auth={"enabled":True, "token":token},
+                  access={"mode":"enforced"}, dashboard={"enabled":True}, mcp={"enabled":False})
+              app = create_server_app(settings=settings)
+              with socket.socket() as sock:
+                  sock.bind(("127.0.0.1", 0))
+                  base = "http://127.0.0.1:" + str(sock.getsockname()[1])
+                  server = uvicorn.Server(uvicorn.Config(app, lifespan="on", log_level="warning", access_log=False))
+                  task = asyncio.create_task(server.serve(sockets=[sock]))
+                  try:
+                      async with asyncio.timeout(100):
+                          while not server.started:
+                              if task.done():
+                                  await task
+                                  raise RuntimeError("Uvicorn did not start")
+                              await asyncio.sleep(0.05)
+                      space, scope = await populate(base, token)
+                      async with async_playwright() as pw:
+                          browser = await pw.chromium.launch()
+                          try:
+                              await browser_check(browser, base, token, space, scope)
+                          finally:
+                              await browser.close()
+                  finally:
+                      server.should_exit = True
+                      await task
+
+          if __name__ == "__main__":
+              asyncio.run(main())
+          PY
+          PYTHONPATH="$PWD/src:$PWD" .venv/bin/python -u "$RUNNER_TEMP/pc3750/live.py"
+          git diff --exit-code -- plugins/knowledge-base
