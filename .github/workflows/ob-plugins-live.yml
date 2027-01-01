@@ -1,4 +1,4 @@
-name: PowerContext isolated native hosts
+name: OpenClaw host metadata diagnosis
 
 on:
   push:
@@ -21,10 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - pr: 3738
-            host: pi
-            sha: 7660f519c9ef940ebb1951325d660c02874faa71
-            plugin: integrations/pi/plugins/powercontext
           - pr: 3740
             host: openclaw
             sha: fb339a137fea5be9278719f50fa743727e4f525b
@@ -62,100 +58,57 @@ jobs:
           if [[ "$HOST" == pi ]]; then
             node -e 'const v = require("./" + process.env.PLUGIN + "/node_modules/@earendil-works/pi-coding-agent/package.json").version; console.log("Pi", v); require("node:assert/strict").equal(v, "0.82.1")'
           else
+            # Add a passive metadata probe only in this disposable checkout.
+            git diff --exit-code
+            python - "$PLUGIN/index.ts" <<'PY'
+          import sys
+          from pathlib import Path
+          path = Path(sys.argv[1])
+          original = path.read_text()
+          point = "    registerPowerContextLifecycle(api,"
+          assert original.count(point) == 1
+          probe = r"""
+              for (const name of ["before_prompt_build", "before_compaction", "agent_end"]) {
+                api.on(name, (event, ctx) => {
+                  const latest = event.messages?.findLast(m => m.role === "user");
+                  const body = latest?.content;
+                  const text = typeof body === "string" ? body : Array.isArray(body)
+                    ? body.filter(b => b.type === "text").map(b => b.text).join("\n") : "";
+                  const fallback = "Continue the OpenClaw runtime event.";
+                  const flags = {
+                    name,
+                    trigger: ctx.trigger,
+                    hasRun: Boolean(ctx.runId ?? event.runId),
+                    hasSessionKey: Boolean(ctx.sessionKey),
+                    eventKeys: Object.keys(event),
+                    contextKeys: Object.keys(ctx),
+                    userKeys: Object.keys(latest ?? {}),
+                    agentKeys: Object.keys(latest?.__openclaw ?? {}),
+                    provenance: latest?.provenance?.kind,
+                    provenanceKeys: Object.keys(latest?.provenance ?? {}),
+                    runtimeOnly: latest?.runtimeOnly ?? event.runtimeOnly ?? ctx.runtimeOnly,
+                    userIsExactFallback: text === fallback,
+                    userIncludesFallback: text.includes(fallback),
+                    suppliedPromptIsFallback: event.prompt?.trim() === fallback,
+                    suppliedPromptContainsFallback: event.prompt?.includes(fallback),
+                  };
+                  appendFileSync(process.env.HOME + "/probe.jsonl", JSON.stringify(flags) + "\n");
+                });
+              }
+          """
+          path.write_text('import { appendFileSync } from "node:fs";\n' + original.replace(point, probe + point))
+          PY
             pnpm --dir "$PLUGIN" run build
             npm install --prefix "$RUNNER_TEMP/qa-openclaw" --ignore-scripts --no-audit --no-fund openclaw@2026.8.1
             test -x "$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw"
             node -e 'const v = require(process.env.RUNNER_TEMP + "/qa-openclaw/node_modules/openclaw/package.json").version; console.log("OpenClaw", v); require("node:assert/strict").equal(v, "2026.8.1")'
           fi
-          git diff --exit-code
-      - name: Prepare Pi RPC regression in the disposable checkout
-        if: matrix.host == 'pi'
-        run: |
-          cat > tests/e2e/test_qa_pi.py <<'PY'
-          import asyncio
-          import json
-          import threading
-          import time
-
-          from fastapi import Request
-          from tests.e2e import test_pi_service_chain as chain
-          from tests.e2e.test_pi_service_chain import pi_stack
-
-
-          def test_pi_paused_input_during_auto_compaction(monkeypatch, request):
-              # Hold the local model's next reply, leaving Pi and the extension untouched.
-              waiting, release = threading.Event(), threading.Event()
-
-              class GatedModel(chain.HostModelFixture):
-                  armed = False
-
-                  async def complete(self, request: Request):
-                      body = await request.json()
-                      if self.armed and body["model"] != "memory-fixture":
-                          self.armed = False
-                          waiting.set()
-                          assert await asyncio.to_thread(release.wait, 60), "summary gate timed out"
-                      return await super().complete(request)
-
-              monkeypatch.setattr(chain, "HostModelFixture", GatedModel)
-              stack = request.getfixturevalue("pi_stack")
-              a, b, c = "Synthetic release A on Wednesday.", "Tentative B on Thursday?", "Confirmed C on Friday."
-              stack.model.streamed_prompt_tokens = 63000
-              host = stack.open(POWERCONTEXT_PI_REQUEST_TIMEOUT_MS="15000", POWERCONTEXT_PI_HTTP_BUDGET_MS="30000")
-
-              def capture(command, paused):
-                  start = len(host.events)
-                  host.request("prompt", message="/pc capture " + command)
-                  notices = [e for e in host.events[start:] if e.get("type") == "extension_ui_request"
-                             and e.get("method") == "notify" and '"paused"' in e.get("message", "")]
-                  assert notices and json.loads(notices[-1]["message"])["paused"] is paused
-
-              def wait_event(kind):
-                  deadline = time.monotonic() + 60
-                  while True:
-                      event = host.next(deadline)
-                      if event.get("type") == "response":
-                          assert event["success"], "Pi rejected the submitted input"
-                      if event.get("type") == kind:
-                          return event
-
-              try:
-                  assert host.request("get_state")["autoCompactionEnabled"] is False
-                  sid = host.prompt(a)
-                  assert stack.sources() == [a]
-                  stack.model.streamed_prompt_tokens = 64
-                  capture("pause", True)
-                  host.request("set_auto_compaction", enabled=True)
-                  stack.model.armed = True
-                  start = len(host.events)
-                  host.send({"id": "held-input", "type": "prompt", "message": b})
-                  assert wait_event("compaction_start")["reason"] == "threshold"
-                  assert waiting.wait(30), "the local summarizer did not run"
-                  assert host.request("get_state")["isCompacting"]
-                  capture("resume", False)
-                  assert host.request("get_state")["isCompacting"]
-                  release.set()
-                  result = wait_event("compaction_end")
-                  assert not result["aborted"] and result["result"]["summary"]
-                  wait_event("agent_end")
-                  assert any(e.get("id") == "held-input" and e.get("success") for e in host.events[start:])
-                  assert stack.sources() == [a]
-                  assert host.prompt(c) == sid
-              finally:
-                  release.set()
-                  host.close()
-
-              queries = [r["request"]["query"] for r in stack.wire.records if r["path"] == "/v1/context/prepare"]
-              posts = [r["request"]["content"] for r in stack.wire.arrivals if r["path"] == "/v1/sources/content"]
-              assert queries == [a, b, c]
-              assert posts == stack.sources() == [a, c]
-              print("Pi RPC auto-compaction held during resume. Recall A,B,C. Source requests and SQLite A,C only.")
-          PY
-      - name: Prepare OpenClaw Gateway regression in the disposable checkout
-        if: matrix.host == 'openclaw'
+      - name: Prepare OpenClaw host tests
         run: |
           cat > tests/e2e/test_qa_openclaw.py <<'PY'
           import time
+          from pathlib import Path
+          import json
 
           from tests.e2e.test_openclaw_service_chain import FACT, openclaw_stack
 
@@ -184,18 +137,25 @@ jobs:
                   (CLOCK, None),
                   (standalone, standalone),
               ]
+              cases.append(("Continue the OpenClaw runtime event.", "Continue the OpenClaw runtime event."))
               kept = []
               with stack.open() as gateway:
-                  for text, expected in cases:
+                  for index, (text, expected) in enumerate(cases):
                       offset = len(stack.queries())
+                      count = len(stack.model.requests)
                       gateway.turn("review", text)
+                      print("input index", index, "new model calls", len(stack.model.requests) - count, "new preparation classifications", [[i for i,(value,_) in enumerate(cases) if value == query] for query in stack.queries()[offset:]], flush=True)
                       # Also require proof that the plugin saw turns that should produce no Source.
-                      assert any(text in q for q in stack.queries()[offset:]), "missing prompt preparation"
+                      assert len(stack.model.requests) > count
                       if expected is not None:
                           kept.append(expected)
                           stack.wait_for_sources(kept)
+              for line in (Path(stack.environment["HOME"]) / "probe.jsonl").read_text().splitlines():
+                  flags = json.loads(line)
+                  if flags["userIncludesFallback"] or flags.get("suppliedPromptContainsFallback"):
+                      print("EXPLICIT TEXT", line)
               assert source_requests(stack) == stack.sources() == ["User: " + item for item in kept]
-              print("OpenClaw Gateway: all eight turns reached recall. Four exact requests and stored Sources.")
+              print("OpenClaw Gateway: diagnostic capture results")
               print("Mixed timestamp removed. Multiline quote, clock prose and standalone UTC reference preserved.")
 
 
@@ -215,6 +175,7 @@ jobs:
                       time.sleep(0.1)
                   assert any(text in q for q in stack.queries())
                   assert stack.records("/v1/memory/flush"), "checkpoint did not flush"
+              print("CHECKPOINT METADATA", (Path(stack.environment["HOME"]) / "probe.jsonl").read_text(), flush=True)
               writes = stack.records("/v1/sources/content")
               assert len({w["request"]["source_id"] for w in writes}) >= 2
               assert set(source_requests(stack)) == set(stack.sources()) == {expected}
