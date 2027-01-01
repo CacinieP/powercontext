@@ -1,0 +1,298 @@
+name: PR 3747 retained Chinese knowledge base
+on:
+  push:
+    branches: [qa/ob-3747-zh]
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    name: Chinese FastEmbed upgrade and profile conflict
+    if: >-
+      github.repository == 'CacinieP/powercontext' &&
+      github.event.repository.private == false &&
+      github.ref == 'refs/heads/qa/ob-3747-zh'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 52
+    env:
+      BASE_SHA: af7ea5160623b839d9b51f82e7805f97449b1d5e
+      HEAD_SHA: b04e2435ab94b90723ca5f0185ef7522848b1ea0
+      HF_ENDPOINT: https://huggingface.co
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: '1'
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      DO_NOT_TRACK: '1'
+      TOKENIZERS_PARALLELISM: 'false'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: legacy
+          ref: ${{ env.BASE_SHA }}
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: current
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Verify both revisions and their shared dependency lock
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git -C legacy rev-parse HEAD)" = "$BASE_SHA"
+          test "$(git -C current rev-parse HEAD)" = "$HEAD_SHA"
+          git -C legacy rev-parse HEAD
+          git -C current rev-parse HEAD
+          cmp legacy/uv.lock current/uv.lock
+          cmp legacy/pyproject.toml current/pyproject.toml
+          (cd current && uv sync --frozen --no-dev --extra server --extra cli --extra knowledge-base --extra knowledge-base-formats --extra seekdb)
+          root=$(mktemp -d /tmp/pc3747.XXXXXXXX)
+          {
+            echo "QA_ROOT=$root"
+            echo "HF_HOME=$root/hf"
+            echo "POWERCONTEXT_KB_DATA_DIR=$root/shared"
+          } >> "$GITHUB_ENV"
+      - name: Download and run the historical plugin's pinned Chinese model
+        timeout-minutes: 12
+        env:
+          HF_HUB_DOWNLOAD_TIMEOUT: '120'
+          HF_HUB_ETAG_TIMEOUT: '45'
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/legacy/plugins/knowledge-base:$PWD/legacy/src" current/.venv/bin/python -u - <<'PY'
+          import asyncio, hashlib, math, os, time
+          from importlib.metadata import version
+          from pathlib import Path
+          from pc_knowledge_base.embedding import Embedding
+
+          assert __debug__ and not os.getenv("HF_TOKEN") and not os.getenv("HUGGING_FACE_HUB_TOKEN")
+          assert "POWERCONTEXT_KB_MODEL" not in os.environ
+          cache = Path(os.environ["POWERCONTEXT_KB_DATA_DIR"]) / "models"
+          cache.mkdir(parents=True)
+          model = Embedding("BAAI/bge-small-zh-v1.5", str(cache))
+          assert model.revision == "46fbe35fd4374a00fee7de77dfddaeb6dd6a2c59"
+          assert model.dimension == 512
+          print("FastEmbed", version("fastembed"), "ONNX Runtime", version("onnxruntime"))
+          print("Repository loader: Qdrant/bge-small-zh-v1.5 at", model.revision)
+          for attempt in range(1, 4):
+              try:
+                  vectors = asyncio.run(model.embed(["数据库备份", "草莓蛋糕"], query=True))
+                  break
+              except Exception as exc:
+                  print("Official model inference attempt", attempt, "failed:", type(exc).__name__)
+                  if attempt == 3:
+                      raise SystemExit("The PR's pinned Chinese model could not download or run. No fallback was used.") from None
+                  time.sleep(5 * attempt)
+          assert len(vectors) == 2 and vectors[0] != vectors[1]
+          assert all(len(v) == 512 and all(map(math.isfinite, v)) and any(v) for v in vectors)
+          snapshot = cache / "models--Qdrant--bge-small-zh-v1.5" / "snapshots" / model.revision
+          with (snapshot / "model_optimized.onnx").open("rb") as f:
+              print("Loaded 512-dimensional vectors. ONNX SHA256", hashlib.file_digest(f, "sha256").hexdigest())
+          PY
+      - name: Prepare the upgrade and readback tests outside both checkouts
+        run: |
+          set -euo pipefail
+          cat > "$QA_ROOT/check.py" <<'PY'
+          import asyncio, hashlib, json, math, os, secrets, shutil, struct, sys
+          from contextlib import AsyncExitStack
+          from importlib.metadata import version
+          from pathlib import Path
+
+          import httpx, powercontext
+          from powercontext.server.factory import create_server_app
+          from powercontext.server.settings import ServerSettings
+
+          ENGINE, STEP, OP = sys.argv[1:]
+          ROOT = Path(os.environ["POWERCONTEXT_HOME"]).parent
+          TREE = Path.cwd()
+          PLUGINS = ROOT / "plugins"
+          URL = "/v1/plugins/knowledge-base/api"
+          DOCS = {
+              "backup.md":"数据库备份使用离线快照。定期演练数据库备份和恢复，核对数据是否完整。",
+              "cake.md":"草莓蛋糕的做法。将鸡蛋和白砂糖打发，拌入面粉，再放入烤箱烘焙。",
+              "moon.md":"月球探测任务使用轨道飞行器。月球探测包括绘制月球表面地形和采集岩石样本。",
+          }
+          MODES = ("fts", "vector", "hybrid")
+          OLD = STEP == "legacy"
+          BLOCKED = STEP in ("conflict", "pinned-conflict")
+          PINNED = STEP in ("restore", "pinned-conflict", "verify")
+          assert __debug__ and os.environ["HF_HUB_OFFLINE"] == "1"
+          assert ENGINE in ("sqlite", "seekdb") and ROOT.name == ENGINE
+          assert TREE.name == ("legacy" if OLD else "current")
+          assert Path(powercontext.__file__).resolve().is_relative_to(TREE / "src")
+          assert version("pylibseekdb") == "1.4.0.post2"
+          assert os.environ.get("POWERCONTEXT_KB_MODEL") == ("BAAI/bge-small-en-v1.5" if BLOCKED else None)
+          record = ROOT / "fixture.json"
+          data = json.loads(record.read_text()) if record.exists() else {}
+          db = ({"kind":"sqlite","url":f"sqlite+aiosqlite:///{ROOT/'core.db'}"} if ENGINE == "sqlite" else
+                {"kind":"seekdb","path":str(ROOT / "native")})
+
+          async def routes():
+              source = TREE / "plugins" / "knowledge-base"
+              installed = PLUGINS / "knowledge-base"
+              if installed.exists():
+                  shutil.rmtree(installed)
+              shutil.copytree(source, installed, ignore=shutil.ignore_patterns("frontend", "node_modules", "__pycache__"))
+              for file in ("plugin.py", "pc_knowledge_base/service.py", "pc_knowledge_base/embedding.py"):
+                  assert (installed / file).read_bytes() == (source / file).read_bytes()
+              token_path = ROOT / "temporary-auth"
+              if OLD:
+                  token_path.write_text(secrets.token_urlsafe(36))
+              token = token_path.read_text()
+              settings = ServerSettings(workspace=ROOT, database=db, plugins_dir=PLUGINS,
+                  runtime={"artifact_processing_families":[]}, auth={"enabled":True, "token":token},
+                  access={"mode":"enforced"}, dashboard={"enabled":False}, mcp={"enabled":False})
+              app = create_server_app(settings=settings)
+              async with app.router.lifespan_context(app), httpx.AsyncClient(
+                      transport=httpx.ASGITransport(app=app), base_url="http://testserver", timeout=180,
+                      headers={"Authorization":"Bearer "+token}) as client:
+                  async def call(method, path, *, conflict=False, **kwargs):
+                      res = await client.request(method, URL + path, **kwargs)
+                      if conflict:
+                          assert res.status_code == 409, (method, path, res.status_code)
+                          assert "Embedding profile changed" in res.text
+                          print("HTTP 409", method, path, kwargs.get("json", {}).get("mode", ""))
+                          return
+                      assert res.is_success, (method, path, res.status_code)
+                      return res.json()
+
+                  space = (await call("GET","/me/default-space"))["space_scope_id"]
+                  creation = {"title":"中文旧库", "space_scope_id":space, "idempotency_key":"initial"}
+                  if OLD:
+                      kb = await call("POST", "/knowledge-bases", json=creation)
+                      data.update(space=space, scope=kb["scope_id"], profile=kb["value"]["embedding_profile"], docs={})
+                  assert space == data["space"]
+                  scope = data["scope"]
+                  prefix = "/scopes/" + scope
+                  async def inventory():
+                      result = await call("GET","/knowledge-bases",params={"space_scope_id":space})
+                      assert [item["scope_id"] for item in result["items"]] == [scope]
+
+                  async def upload(name):
+                      receipt = await call("POST", prefix + "/uploads", params={"relative_path":name,"idempotency_key":name},
+                                           content=DOCS[name].encode(), headers={"Content-Type":"application/octet-stream"})
+                      async with asyncio.timeout(150):
+                          while True:
+                              row = await call("GET",prefix+"/imports/"+receipt["request_id"])
+                              if row["state"] in ("completed","failed"):
+                                  break
+                              await asyncio.sleep(0.25)
+                      assert row["state"] == "completed" and row["published_revision"] == 1, (name,row["state"])
+                      data["docs"][name] = receipt["document_id"]
+                      print("Published", name, "revision 1")
+
+                  async def query(term, name):
+                      for mode in MODES:
+                          result = await call("POST", "/retrieve", conflict=BLOCKED,
+                              json={"scope_ids":[scope],"space_scope_id":space,"mode":mode,"query":term,"limit":5})
+                          if BLOCKED:
+                              continue
+                          hit = result["hits"][0]
+                          doc = hit["document"]
+                          assert hit["relative_path"] == name and doc["artifact_id"] == data["docs"][name]
+                          assert doc["revision"] == 1 and hit["text"].strip() == DOCS[name]
+                          chunk = await call("GET", prefix + f"/documents/{doc['artifact_id']}/revisions/1/chunks/{hit['chunk_id']}")
+                          assert chunk["text"] == hit["text"]
+                          print(mode, "top result and saved chunk verified:", name)
+
+                  await inventory()
+                  if BLOCKED:
+                      await call("POST", "/knowledge-bases", conflict=True,
+                                 json={**creation,"title":"拒绝创建","idempotency_key":"blocked-"+STEP})
+                      await call("GET", prefix + "/settings", conflict=True)
+                      await call("POST", prefix + "/uploads", conflict=True,
+                                 params={"relative_path":"blocked.md","idempotency_key":"blocked-"+STEP},
+                                 content=b"not published", headers={"Content-Type":"application/octet-stream"})
+                      await query("数据库备份", "backup.md")
+                      await inventory()
+                  else:
+                      config = await call("GET", prefix+"/settings")
+                      assert config["value"]["embedding_profile"] == data["profile"]
+                      if OLD:
+                          await upload("backup.md")
+                          await upload("cake.md")
+                      await query("数据库备份","backup.md")
+                      if STEP == "restore":
+                          await upload("moon.md")
+                      if PINNED:
+                          await query("月球探测","moon.md")
+                  record.write_text(json.dumps(data))
+
+          async def inspect():
+              # Reopen the actual persisted store in a separate process after the app has shut down.
+              from sqlalchemy import select
+              from pc_knowledge_base.store import chunks, resources
+              from pc_knowledge_base.embedding import Embedding
+              from powercontext.builtin.plugins.storage import SQLitePluginStorage, open_plugin_resources
+              zh = Embedding("BAAI/bge-small-zh-v1.5", str(ROOT))
+              assert zh.dimension == 512 and data["profile"] == zh.profile
+              async with AsyncExitStack() as stack:
+                  if ENGINE == "sqlite":
+                      (file,) = ROOT.rglob("knowledge-base.sqlite3")
+                      storage = SQLitePluginStorage(file)
+                      stack.push_async_callback(storage.aclose)
+                  else:
+                      from powercontext.builtin.persistence.seekdb.profile import SeekDBConfig, SeekDBProfile
+                      cfg = SeekDBConfig.model_validate(db)
+                      assert cfg.path.exists()
+                      profile = await stack.enter_async_context(SeekDBProfile.open(cfg, tables=()))
+                      storage, _ = await open_plugin_resources(cfg, str(ROOT), "knowledge-base", None, stack,
+                                                              connection_options=profile.connection_options)
+                  async with storage.engine().connect() as con:
+                      rows = (await con.execute(select(chunks.c.document_id, chunks.c.chunk_id, chunks.c.result_id,
+                                                       chunks.c.text, chunks.c.embedding))).all()
+                      pins = (await con.execute(select(resources.c.value).where(
+                          resources.c.resource_kind == "deployment", resources.c.resource_key == "embedding-profile-v1"))).scalars().all()
+                  assert pins == ([{"embedding_profile":data["profile"]}] if PINNED else [])
+                  assert len(rows) == len(data["docs"]) == (3 if PINNED else 2)
+                  fingerprints = {}
+                  for doc, chunk, result, text, blob in rows:
+                      name = next(key for key, val in data["docs"].items() if val == doc)
+                      assert text.strip() == DOCS[name]
+                      vector = struct.unpack("<512f", blob)
+                      assert all(map(math.isfinite,vector)) and any(vector)
+                      fingerprints[name] = [doc, chunk, result, text, hashlib.sha256(blob).hexdigest()]
+                  assert len({r[-1] for r in fingerprints.values()}) == len(data["docs"])
+                  for name, previous in data.get("fingerprints",{}).items():
+                      assert fingerprints[name] == previous, ("old content or vector changed", name)
+                  data["fingerprints"] = fingerprints
+                  record.write_text(json.dumps(data))
+                  print(ENGINE, STEP, "persistent documents", len(rows), "deployment marker", bool(pins),
+                        "unchanged original 512d vector digest", fingerprints["backup.md"][-1])
+
+          if __name__ == "__main__":
+              print(ENGINE, STEP, OP, TREE.name, "FastEmbed",version("fastembed"), "pylibseekdb",version("pylibseekdb"))
+              asyncio.run(routes() if OP == "http" else inspect())
+          PY
+          cat > "$QA_ROOT/run.sh" <<'SH'
+          set -euo pipefail
+          umask 077
+          engine=$1
+          root="$QA_ROOT/$engine"
+          mkdir -m 700 "$root" "$root/data"
+          ln -s "$QA_ROOT/shared/models" "$root/data/models"
+          export POWERCONTEXT_HOME="$root/home"
+          export POWERCONTEXT_KB_DATA_DIR="$root/data"
+          export HF_HUB_OFFLINE=1
+          python="$GITHUB_WORKSPACE/current/.venv/bin/python"
+          for phase in legacy conflict restore pinned-conflict verify; do
+            tree="$GITHUB_WORKSPACE/current"
+            if [[ "$phase" == legacy ]]; then tree="$GITHUB_WORKSPACE/legacy"; fi
+            unset POWERCONTEXT_KB_MODEL
+            if [[ "$phase" == *conflict ]]; then export POWERCONTEXT_KB_MODEL=BAAI/bge-small-en-v1.5; fi
+            (
+              cd "$tree"
+              PYTHONPATH="$tree/src:$tree" "$python" -u "$QA_ROOT/check.py" "$engine" "$phase" http
+              PYTHONPATH="$tree/src:$tree/plugins/knowledge-base:$tree" "$python" -u "$QA_ROOT/check.py" "$engine" "$phase" inspect
+            )
+          done
+          echo "PASS $engine Chinese data retained, 12 HTTP 409 responses, profile restored, new document written and reopened"
+          SH
+      - name: Run the application across five SQLite process lifetimes
+        timeout-minutes: 14
+        run: bash "$QA_ROOT/run.sh" sqlite
+      - name: Repeat on persistent native SeekDB with pylibseekdb 1.4.0.post2
+        timeout-minutes: 20
+        run: bash "$QA_ROOT/run.sh" seekdb
