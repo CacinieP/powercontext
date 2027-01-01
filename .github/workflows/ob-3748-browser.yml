@@ -1,0 +1,152 @@
+name: Exact revision ZIP and HTMX history on Chromium
+on:
+  push:
+    branches: [qa/ob-3748-browser]
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.repository == 'CacinieP/powercontext' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: f3b200d5cbc138513f645b14e0a17d6e0f099660
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Prepare the PR under test
+        run: |
+          git rev-parse HEAD
+          uv sync --frozen --no-dev --extra server --group website-tests
+          uv pip install 'pytest>=9,<10'
+          .venv/bin/python -m playwright install chromium
+      - name: Run a real browser against the loopback Dashboard with synthetic SQLite data
+        env:
+          POWERCONTEXT_HOME: ${{ runner.temp }}/pc
+        run: |
+          .venv/bin/python -u - <<'PY'
+          import asyncio
+          import base64
+          import io
+          import socket
+          import tempfile
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import urlencode, urlparse, parse_qs
+
+          from playwright.async_api import async_playwright, expect
+          import uvicorn
+          from tests.test_dashboard_skill_package import _server, _scope, _build_skill_zip
+          from powercontext.server.dashboard import mount_dashboard
+
+          async def test(root):
+              async with _server(root) as (app, client, _):
+                  if not any(r.path == '/dashboard/static' for r in app.routes):
+                      mount_dashboard(app)
+                  client.headers['Authorization'] = 'Bearer admin'
+                  scope = await _scope(client)
+                  target = None
+                  files = {"references/部署/检查清单.md": (b"check", 0o100644)}
+                  for revision in (1,2):
+                      if revision == 2:
+                          files["scripts/check.sh"] = (b"#!/bin/sh\nexit 1\n", 0o100755)
+                      payload = dict(scope_id=scope, archive_base64=base64.b64encode(_build_skill_zip(files, f"Rev {revision}")).decode(), reason="Revision test")
+                      if target:
+                          payload["target"] = target
+                      proposal = await client.post("/v1/skill/package/propose", json=payload)
+                      assert proposal.status_code == 201, proposal.status_code
+                      c = proposal.json()
+                      approval = await client.post("/v1/candidates/approve",json=dict(scope_id=scope, candidate_id=c["candidate_id"], expected_version=c["version"]))
+                      assert approval.status_code == 200, approval.status_code
+                      target = approval.json()["result_artifact"]
+                      assert target["revision"] == revision
+                  with socket.socket() as sock:
+                      sock.bind(("127.0.0.1", 0))
+                      base = "http://127.0.0.1:" + str(sock.getsockname()[1])
+                      uv = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="warning", access_log=False))
+                      process = asyncio.create_task(uv.serve(sockets=[sock]))
+                      try:
+                          while not uv.started:
+                              if process.done():
+                                  await process
+                                  raise RuntimeError("server failed")
+                              await asyncio.sleep(0.05)
+                          async with async_playwright() as pw:
+                              browser = await pw.chromium.launch()
+                              try:
+                                  ctx = await browser.new_context(accept_downloads=True, viewport={"width":1440, "height":1100})
+                                  await ctx.add_cookies([dict(name="powercontext_dashboard_token", value="admin", url=base)])
+                                  page = await ctx.new_page()
+                                  page.set_default_timeout(12000)
+                                  url = base + "/dashboard/skill?" + urlencode(dict(scope=scope,artifact=target["artifact_id"],revision="2",lang="en"))
+                                  reqs = []
+                                  page.on("request", lambda r: reqs.append(r) if "/dashboard/skill-package-download?" in r.url else None)
+                                  resp = await page.goto(url)
+                                  assert resp.status == 200 and await page.evaluate("typeof htmx !== 'undefined'")
+                                  link = page.locator("[data-skill-package-download]")
+                                  async def verify(rev):
+                                      await expect(link).to_contain_text(f"revision {rev}")
+                                      async with page.expect_download() as download:
+                                          await link.click()
+                                      event = await download.value
+                                      path = root / f"browser-r{rev}.zip"
+                                      await event.save_as(path)
+                                      assert f"-r{rev}.zip" in event.suggested_filename
+                                      assert parse_qs(urlparse(event.url).query)["revision"] == [str(rev)]
+                                      assert not any("hx-request" in r.headers for r in reqs)
+                                      with zipfile.ZipFile(path) as archive:
+                                          assert archive.testzip() is None
+                                          assert ("scripts/check.sh" in archive.namelist()) == (rev == 2)
+                                          assert "references/部署/检查清单.md" in archive.namelist()
+                                          assert f"Rev {rev}".encode() in archive.read("SKILL.md")
+                                      await expect(page.locator("#workspace")).to_be_visible()
+                                      print("ZIP saved and read, workspace retained, revision",rev)
+                                  await verify(2)
+                                  await page.get_by_role("link", name="Files · r1", exact=True).click()
+                                  await expect(link).to_contain_text("revision 1")
+                                  await verify(1)
+                                  held, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                                  async def delay(route):
+                                      if route.request.headers.get("hx-history-restore-request") == "true" and "revision=2" in route.request.url:
+                                          response = await route.fetch()
+                                          held.set()
+                                          await release.wait()
+                                          try:
+                                              await route.fulfill(response=response)
+                                          finally:
+                                              done.set()
+                                      else:
+                                          await route.continue_()
+                                  await page.route("**/dashboard/skill?*",delay)
+                                  await page.evaluate("history.back()")
+                                  await asyncio.wait_for(held.wait(), timeout=10)
+                                  await page.evaluate("history.forward()")
+                                  await expect(link).to_contain_text("revision 1")
+                                  release.set()
+                                  await asyncio.wait_for(done.wait(), timeout=10)
+                                  await page.unroute("**/dashboard/skill?*", delay)
+                                  assert "revision=1" in page.url
+                                  await verify(1)
+                                  print("Held r2 Back, Forward to r1, released prior request, downloaded r1")
+                                  await ctx.clear_cookies()
+                                  async with page.expect_response(lambda r: "/dashboard/skill?" in r.url and "revision=2" in r.url) as response:
+                                      await page.evaluate("history.back()")
+                                  lost = await response.value
+                                  assert lost.status == 401, lost.status
+                                  await expect(link).to_have_count(0)
+                                  panel = page.locator("[data-skill-package]")
+                                  await expect(panel).to_have_text(await panel.get_attribute("data-denied"))
+                                  print("PASS Chromium",browser.version, "unauthenticated history 401, cleared download and package rows")
+                              finally:
+                                  await browser.close()
+                      finally:
+                          uv.should_exit = True
+                          await process
+
+          with tempfile.TemporaryDirectory() as tmp:
+              asyncio.run(test(Path(tmp)))
+          PY
