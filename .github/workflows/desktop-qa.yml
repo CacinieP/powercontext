@@ -1,4 +1,4 @@
-name: PowerContext Linux desktop edge cases
+name: PowerContext Linux desktop keyboard pagination
 
 on:
   push:
@@ -18,11 +18,8 @@ jobs:
       matrix:
         include:
           - pr: 3741
-            revision: abb5431506fde163223947abed9622231fadff0c
+            revision: e400cb53cd210c6fdc8673f0f855ee9f78d4ed28
             test: ui/tests/topbar-space-search.test.tsx
-          - pr: 3751
-            revision: 4a7786945bd7110af04fd51bab3f48cee2881f11
-            test: ui/tests/memory-retry.test.tsx
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_PROFILE_TEST_DEBUG: '0'
@@ -104,15 +101,13 @@ jobs:
           export XDG_RUNTIME_DIR
           XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/desktop-runtime.XXXXXX")"
           xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- .venv/bin/python -u - <<'PY'
-          import json, os, sys, tempfile, time
+          import json, os, sys, tempfile
           from pathlib import Path
-          from urllib.parse import quote
           sys.path.insert(0, "desktop/tests")
           import installed_linux_ui as ui
           from installed_linux_workflow import InstalledPage
-          from installed_fixture import exact_memory_text, saved_reference
+          from installed_fixture import saved_reference
 
-          pr = int(os.environ["PR_NUMBER"])
           switcher = "//button[contains(@class, 'scope-switcher')]"
           search = "//input[@placeholder='搜索记忆']"
           row = "return [...document.querySelectorAll('.memory-list-row')].some(r => r.textContent.includes(arguments[0]))"
@@ -133,6 +128,10 @@ jobs:
               response.raise_for_status()
               return saved_reference(response.json())
 
+          def press(page, key, count=1):
+              keys = [{"type":"keyDown","value":key}, {"type":"keyUp","value":key}]
+              page.request("/actions", {"actions":[{"type":"key","id":"installed-ui-keyboard","actions":keys * count}]})
+
           def duplicates(page, server, scope):
               title = "ReleaseXYZ"
               scopes = {create(server, title, f"qa3741-duplicate-{i:02d}") for i in range(51)}
@@ -152,12 +151,21 @@ jobs:
                   r => r.querySelector('[title="ReleaseXYZ"]')).length === arguments[0]"""
               page.wait(count, [50])
               page.wait(checked, [scope])
-              page.click("//*[@role='menuitem' and normalize-space(.)='加载更多空间']")
+              page.wait("""return document.activeElement === document.querySelector('input[placeholder="按名称搜索记忆空间"]')""")
+              press(page, "\ue015", 52)
+              page.wait("return document.activeElement?.getAttribute('role') === 'menuitem' && document.activeElement.textContent.trim()==='加载更多空间'")
+              print("Keyboard reached Load more after 51 radio items")
+              press(page, "\ue007")
               page.wait(count, [51])
               ids = page.observe("""return [...document.querySelectorAll('[role=menuitemradio]')].filter(
                   r => r.querySelector('[title="ReleaseXYZ"]')).map(r => r.querySelector('small').textContent.trim())""")
               assert set(ids) == scopes
-              select(page, target, title)
+              page.wait("""return document.activeElement?.getAttribute('role')==='menuitemradio' &&
+                  document.activeElement.querySelector('small')?.textContent.trim()===arguments[0]""", [target])
+              print("Keyboard focus moved to the first new item, number 51, after the pager was removed")
+              press(page, "\ue007")
+              page.wait("return !document.querySelector('[role=menu]')")
+              page.wait("return document.querySelector('.scope-switcher')?.getAttribute('aria-label')?.includes(arguments[0])", [title])
               page.wait(row, ["chosenitem"])
               assert not page.observe(row, ["wrongspace"])
               page.click(switcher)
@@ -190,72 +198,8 @@ jobs:
               page.wait("""return document.querySelector('input[placeholder="按名称搜索记忆空间"]')?.value === ''""")
               page.press_escape()
               page.wait("return !document.querySelector('[role=menuitemradio]')")
-              return {"duplicatesAcrossPages": True, "exactScopeAndContent": True, "reopenedAndCheckedOnce": True,
+              return {"keyboardPagingAndExactSelection": True, "duplicatesAcrossPages": True, "exactScopeAndContent": True, "reopenedAndCheckedOnce": True,
                       "neutralPendingLabel": True,"enterClosesSingleResult": True}
-
-          def retry(page, server, scope):
-              other = create(server, "OtherScope", "qa3751-secondary")
-              save(server, other, "controlnote new scope")
-              original = "retryalpha latequery original text"
-              ref = save(server, scope, "initial note")
-              path = f"/v1/scopes/{quote(scope, safe='')}/artifacts/atomic-memory/{quote(ref['artifact_id'], safe='')}"
-              for prior,text in enumerate(("edited note",original), start=1):
-                  update=server.put(path, headers={"If-Match":f'"revision:{prior}"'}, json={
-                      "content":{"schema":"powercontext.atomic-memory.v1","kind":"note","text":text}
-                  }).raise_for_status().json()
-                  assert update["revision"] == prior+1 and update["content"]["text"] == text
-              ref={**ref,"revision":3}
-              revision = ref["revision"]
-              assert exact_memory_text(server, scope, ref) == original
-              exact = f"{path}/revisions/{revision}"
-              (root/"exact").write_text(exact)
-              page.type(search, "retryalpha")
-              page.button("重试")
-              page.wait(row, [original])
-              assert (root/"search-count").read_text() == "xx"
-              print("Search timeout then same query succeeded")
-              page.click("//button[contains(@class, 'memory-list-row') and contains(., 'retryalpha')]")
-              page.element("//button[normalize-space(.)='重试']")
-              assert (root/"detail-count").read_text() == "x"
-              replacement = "retryalpha latequery replacement text"
-              changed = server.put(path, headers={"If-Match":f'"revision:{revision}"'}, json={
-                  "content":{"schema":"powercontext.atomic-memory.v1","kind":"note","text":replacement}
-              }).raise_for_status().json()
-              assert changed["revision"] == 4 and changed["content"]["text"] == replacement
-              page.button("重试")
-              page.wait("return document.querySelector('.memory-detail-text')?.textContent === arguments[0]", [original])
-              assert (root/"detail-count").read_text() == "xx"
-              print("Detail timeout then exact original revision succeeded despite changed head", revision, changed["revision"])
-              page.press_escape()
-              page.wait("return !document.querySelector('.memory-detail-text')")
-              page.type(search, "latequery")
-              for _ in range(80):
-                  if (root/"held").exists():
-                      break
-                  time.sleep(0.1)
-              assert (root/"held").exists()
-              page.click(switcher)
-              select(page, other, "OtherScope")
-              page.wait(row, ["controlnote"])
-              assert not (root/"sent").exists()
-              (root/"release").touch()
-              for _ in range(40):
-                  if (root/"sent").exists():
-                      break
-                  time.sleep(0.1)
-              assert (root/"sent").exists()
-              time.sleep(1)
-              assert page.observe(row, ["controlnote"]) and not page.observe(row, ["latequery"])
-              assert page.observe("""return document.querySelector('input[placeholder="搜索记忆"]')?.value === ''""")
-              assert exact_memory_text(server, scope, ref) == original
-              # Exercise an over-limit field value via a DOM input event. Rust
-              # rejects this input deterministically before submitting the search.
-              page.observe("""const input=document.querySelector('input[placeholder="搜索记忆"]');
-                  const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
-                  setter.call(input, 'x'.repeat(8193));input.dispatchEvent(new Event('input',{bubbles:true}));""")
-              page.wait("return document.body.innerText.includes('请检查输入内容和长度')")
-              assert page.observe("""return ![...document.querySelectorAll('button')].some(b => b.textContent.trim()==='重试')""")
-              return {"invalidQueryNoRetry": True, "realTimeoutRetry": True, "exactRevisionAfterUpdate": True, "lateReplyAfterScopeSwitch": True}
 
           def exercise(client, prefix, server, scope):
               page = InstalledPage(client, prefix)
@@ -271,54 +215,12 @@ jobs:
                   page.button("记忆")
                   page.click(switcher)
                   select(page, scope, "Desktop installed CI")
-                  return (duplicates if pr == 3741 else retry)(page, server, scope)
+                  return duplicates(page, server, scope)
               except Exception:
+                  print("Focused item", page.observe("return [document.activeElement?.tagName, document.activeElement?.getAttribute('role'), document.activeElement?.innerText?.slice(0, 120)]"))
                   print("Isolated test window", page.observe("return document.body.innerText.slice(0, 1400)"))
                   raise
 
-          # Delay only the isolated fixture's HTTP responses. Keep Rust IPC, HTTP timeouts,
-          # production WebKit assets, Server wheel and SQLite unchanged.
-          hook = """
-                  if scope["type"] == "http":
-                      import asyncio
-                      folder = Path(__QA_FOLDER__)
-                      path = scope["path"]
-                      if (folder/"exact").exists():
-                          is_detail = path == (folder/"exact").read_text()
-                          is_search = path == "/v1/memory/search"
-                          if is_search or is_detail:
-                              key = "detail" if is_detail else "search"
-                              if is_search:
-                                  original_receive = receive
-                                  event = await original_receive()
-                                  payload = json.loads(event["body"])
-                                  if payload["query"] == "latequery":
-                                      key = "late"
-                                  elif payload["query"] != "retryalpha":
-                                      key = "other"
-                                  events = [event]
-                                  async def replay():
-                                      return events.pop() if events else await original_receive()
-                                  receive = replay
-                              original_send = send
-                              async def delayed(message):
-                                  if message["type"] == "http.response.start":
-                                      counter = folder / (key + "-count")
-                                      with counter.open("a") as f:
-                                          f.write("x")
-                                      if key in {"search","detail"} and counter.read_text() == "x":
-                                          await asyncio.sleep(18)
-                                      if key == "late":
-                                          (folder/"held").touch()
-                                          for _ in range(130):
-                                              if (folder/"release").exists():
-                                                  break
-                                              await asyncio.sleep(0.1)
-                                  await original_send(message)
-                                  if key == "late" and message["type"] == "http.response.body" and not message.get("more_body"):
-                                      (folder/"sent").touch()
-                              send = delayed
-          """
           ui.exercise_memory = exercise
           binary = Path(os.environ["QA_EXECUTABLE"]).resolve(strict=True)
           with tempfile.TemporaryDirectory() as tmp:
@@ -328,14 +230,6 @@ jobs:
                   env[f"XDG_{key}_HOME"] = str(root / key)
               ui.seed_profile(root / "DATA")
               report = {}
-              if pr == 3751:
-                  fixture = Path("desktop/tests/real_server.py")
-                  source = fixture.read_text()
-                  anchor = "        await forward_with_response_loss(app, scope, receive, send, config.get("
-                  assert source.count(anchor) == 1
-                  patched = source.replace(anchor, hook.replace("__QA_FOLDER__", repr(tmp)) + anchor)
-                  compile(patched, str(fixture), "exec")
-                  fixture.write_text(patched)
               with ui.isolated_server() as (server, scope, digest):
                   print("Xvfb", binary, "isolated Server wheel SHA256", digest)
                   try:
