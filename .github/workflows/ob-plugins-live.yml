@@ -1,4 +1,4 @@
-name: OpenClaw host metadata diagnosis
+name: OpenClaw isolated Gateway acceptance
 
 on:
   push:
@@ -14,16 +14,17 @@ concurrency:
 jobs:
   host:
     if: github.repository == 'CacinieP/powercontext' && github.event.repository.private == false && github.ref == 'refs/heads/qa/ob-plugins-live'
-    name: PR ${{ matrix.pr }} / ${{ matrix.host }} with local PowerContext
+    name: PR ${{ matrix.pr }} / ${{ matrix.host }} Node ${{ matrix.node }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
+        node: ["22.22.3", "24.15.0"]
         include:
           - pr: 3740
             host: openclaw
-            sha: fb339a137fea5be9278719f50fa743727e4f525b
+            sha: 4a3e380883aad56d388622014522a0d591341943
             plugin: integrations/openclaw/plugins/memory-powercontext
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -32,83 +33,47 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
-          node-version: "24.15.0"
+          node-version: ${{ matrix.node }}
           package-manager-cache: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        if: matrix.node == '24.15.0'
         with:
           python-version: "3.12"
       - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        if: matrix.node == '24.15.0'
         with:
           version: "0.10.12"
           enable-cache: false
-      - name: Check reviewed source and install dependencies
+      - name: Verify pinned source and run full plugin tests
         env:
           EXPECTED_HEAD: ${{ matrix.sha }}
           PLUGIN: ${{ matrix.plugin }}
-          HOST: ${{ matrix.host }}
         shell: bash
         run: |
           git rev-parse HEAD
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          uv sync --locked --python "$(command -v python)"
           npm install --prefix "$RUNNER_TEMP/qa-pnpm" --ignore-scripts --no-audit --no-fund pnpm@11.13.1
           export PATH="$RUNNER_TEMP/qa-pnpm/node_modules/.bin:$PATH"
           node -v
           pnpm --dir "$PLUGIN" install --frozen-lockfile
-          if [[ "$HOST" == pi ]]; then
-            node -e 'const v = require("./" + process.env.PLUGIN + "/node_modules/@earendil-works/pi-coding-agent/package.json").version; console.log("Pi", v); require("node:assert/strict").equal(v, "0.82.1")'
-          else
-            # Add a passive metadata probe only in this disposable checkout.
-            git diff --exit-code
-            python - "$PLUGIN/index.ts" <<'PY'
-          import sys
-          from pathlib import Path
-          path = Path(sys.argv[1])
-          original = path.read_text()
-          point = "    registerPowerContextLifecycle(api,"
-          assert original.count(point) == 1
-          probe = r"""
-              for (const name of ["before_prompt_build", "before_compaction", "agent_end"]) {
-                api.on(name, (event, ctx) => {
-                  const latest = event.messages?.findLast(m => m.role === "user");
-                  const body = latest?.content;
-                  const text = typeof body === "string" ? body : Array.isArray(body)
-                    ? body.filter(b => b.type === "text").map(b => b.text).join("\n") : "";
-                  const fallback = "Continue the OpenClaw runtime event.";
-                  const flags = {
-                    name,
-                    trigger: ctx.trigger,
-                    hasRun: Boolean(ctx.runId ?? event.runId),
-                    hasSessionKey: Boolean(ctx.sessionKey),
-                    eventKeys: Object.keys(event),
-                    contextKeys: Object.keys(ctx),
-                    userKeys: Object.keys(latest ?? {}),
-                    agentKeys: Object.keys(latest?.__openclaw ?? {}),
-                    provenance: latest?.provenance?.kind,
-                    provenanceKeys: Object.keys(latest?.provenance ?? {}),
-                    runtimeOnly: latest?.runtimeOnly ?? event.runtimeOnly ?? ctx.runtimeOnly,
-                    userIsExactFallback: text === fallback,
-                    userIncludesFallback: text.includes(fallback),
-                    suppliedPromptIsFallback: event.prompt?.trim() === fallback,
-                    suppliedPromptContainsFallback: event.prompt?.includes(fallback),
-                  };
-                  appendFileSync(process.env.HOME + "/probe.jsonl", JSON.stringify(flags) + "\n");
-                });
-              }
-          """
-          path.write_text('import { appendFileSync } from "node:fs";\n' + original.replace(point, probe + point))
-          PY
-            pnpm --dir "$PLUGIN" run build
-            npm install --prefix "$RUNNER_TEMP/qa-openclaw" --ignore-scripts --no-audit --no-fund openclaw@2026.8.1
-            test -x "$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw"
-            node -e 'const v = require(process.env.RUNNER_TEMP + "/qa-openclaw/node_modules/openclaw/package.json").version; console.log("OpenClaw", v); require("node:assert/strict").equal(v, "2026.8.1")'
-          fi
+          pnpm --dir "$PLUGIN" run typecheck
+          pnpm --dir "$PLUGIN" test
+          git diff --exit-code
+      - name: Install Gateway and locked Python environment
+        if: matrix.node == '24.15.0'
+        run: |
+          uv sync --locked --python "$(command -v python)"
+          npm install --prefix "$RUNNER_TEMP/qa-openclaw" --ignore-scripts --no-audit --no-fund openclaw@2026.8.1
+          test -x "$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw"
+          node -e 'const v = require(process.env.RUNNER_TEMP + "/qa-openclaw/node_modules/openclaw/package.json").version; console.log("OpenClaw", v); require("node:assert/strict").equal(v, "2026.8.1")'
+          git diff --exit-code
       - name: Prepare OpenClaw host tests
+        if: matrix.node == '24.15.0'
         run: |
           cat > tests/e2e/test_qa_openclaw.py <<'PY'
           import time
-          from pathlib import Path
-          import json
+
+          from tests.e2e.zcode_acceptance.protocol import strings
 
           from tests.e2e.test_openclaw_service_chain import FACT, openclaw_stack
 
@@ -127,6 +92,8 @@ jobs:
               quoted = "Translate “start\nHEARTBEAT_OK\nend”"
               prose = "Current time: a discussion of relativity"
               standalone = "Reference UTC: 2026-12-31 09:40 UTC"
+              literal = "Continue the OpenClaw runtime event."
+              example = "Why does it say “" + literal + "”?"
               cases = [
                   (PREFIX + coffee, coffee),
                   ("HEARTBEAT_OK", None),
@@ -136,27 +103,31 @@ jobs:
                   (prose, prose),
                   (CLOCK, None),
                   (standalone, standalone),
+                  (literal, literal),
+                  (example, example),
               ]
-              cases.append(("Continue the OpenClaw runtime event.", "Continue the OpenClaw runtime event."))
               kept = []
               with stack.open() as gateway:
-                  for index, (text, expected) in enumerate(cases):
+                  for i, (text, expected) in enumerate(cases):
                       offset = len(stack.queries())
-                      count = len(stack.model.requests)
-                      gateway.turn("review", text)
-                      print("input index", index, "new model calls", len(stack.model.requests) - count, "new preparation classifications", [[i for i,(value,_) in enumerate(cases) if value == query] for query in stack.queries()[offset:]], flush=True)
+                      # before_prompt_build gets session history separately from this turn.
+                      # Check the exact recall request without a preceding user message.
+                      gateway.turn(f"review{i}", text)
                       # Also require proof that the plugin saw turns that should produce no Source.
-                      assert len(stack.model.requests) > count
+                      assert any(text in q for q in stack.queries()[offset:]), f"missing preparation at case {i}"
                       if expected is not None:
                           kept.append(expected)
                           stack.wait_for_sources(kept)
-              for line in (Path(stack.environment["HOME"]) / "probe.jsonl").read_text().splitlines():
-                  flags = json.loads(line)
-                  if flags["userIncludesFallback"] or flags.get("suppliedPromptContainsFallback"):
-                      print("EXPLICIT TEXT", line)
+                  # Repeat in a nonempty session. The latest user text in the pre-prompt
+                  # transcript can be the previous turn. Inspect this turn on the model wire.
+                  offset = len(stack.model.requests)
+                  gateway.turn("review9", "HEARTBEAT_OK")
+                  assert any("HEARTBEAT_OK" in text for req in stack.model.requests[offset:]
+                             for msg in req["messages"] if msg.get("role") == "user"
+                             for text in strings(msg["content"])), "repeat-session heartbeat did not reach the model"
               assert source_requests(stack) == stack.sources() == ["User: " + item for item in kept]
-              print("OpenClaw Gateway: diagnostic capture results")
-              print("Mixed timestamp removed. Multiline quote, clock prose and standalone UTC reference preserved.")
+              print("OpenClaw Gateway: 10 first-turn preparations plus a same-session heartbeat. Six exact writes.")
+              print("Mixed timestamp removed. Multiline quote, clock prose, UTC reference, literal and quoted runtime event preserved.")
 
 
           def test_gateway_filters_both_checkpoint_and_end(openclaw_stack):
@@ -175,7 +146,6 @@ jobs:
                       time.sleep(0.1)
                   assert any(text in q for q in stack.queries())
                   assert stack.records("/v1/memory/flush"), "checkpoint did not flush"
-              print("CHECKPOINT METADATA", (Path(stack.environment["HOME"]) / "probe.jsonl").read_text(), flush=True)
               writes = stack.records("/v1/sources/content")
               assert len({w["request"]["source_id"] for w in writes}) >= 2
               assert set(source_requests(stack)) == set(stack.sources()) == {expected}
@@ -183,18 +153,14 @@ jobs:
               print("Source requests:", len(writes), "stored Sources:", len(stack.sources()), "memory readback passed.")
           PY
       - name: Run focused acceptance against loopback services only
+        if: matrix.node == '24.15.0'
         shell: bash
         env:
           HOST: ${{ matrix.host }}
         run: |
           mkdir -p "$RUNNER_TEMP/qa-home"
-          if [[ "$HOST" == pi ]]; then
-            sanity="tests/e2e/test_pi_service_chain.py::test_pi_prompt_is_recalled_in_a_later_pi_session"
-            expected=2
-          else
-            sanity="tests/e2e/test_openclaw_service_chain.py::test_openclaw_prompt_is_recalled_in_a_later_session"
-            expected=3
-          fi
+          sanity="tests/e2e/test_openclaw_service_chain.py::test_openclaw_prompt_is_recalled_in_a_later_session"
+          expected=3
           # Bring up loopback only in a fresh process-local network namespace.
           # Drop to the original runner UID before executing any checkout or package code.
           sudo /usr/bin/unshare --net -- /bin/bash -euc '
@@ -203,7 +169,7 @@ jobs:
           ' -- "$(id -u)" "$(id -g)" /usr/bin/env -i \
             PATH="$PATH" HOME="$RUNNER_TEMP/qa-home" LANG=C.UTF-8 NO_PROXY=localhost,127.0.0.1 \
             PYTHONPATH="$PWD/src:$PWD/scripts:$PWD" POWERCONTEXT_HOME="$RUNNER_TEMP/qa-home/pc" \
-            POWERCONTEXT_TEST_PI_HOST=1 OPENCLAW_CLI_BIN="$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw" \
+            OPENCLAW_CLI_BIN="$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw" \
             .venv/bin/python -m pytest -v -s --tb=short -p no:cacheprovider \
               --basetemp="$RUNNER_TEMP/qa-fixture" --junitxml="$RUNNER_TEMP/qa.xml" \
               "tests/e2e/test_qa_${HOST}.py" "$sanity"
