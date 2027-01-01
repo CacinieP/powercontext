@@ -40,14 +40,26 @@ jobs:
 
           from playwright.async_api import async_playwright, expect
           import uvicorn
-          from tests.test_dashboard_skill_package import _server, _scope, _build_skill_zip
-          from powercontext.server.dashboard import mount_dashboard
+          from tests.test_dashboard_skill_package import _scope, _build_skill_zip
+          from contextlib import asynccontextmanager
+          from secrets import token_urlsafe
+          import httpx
+          from powercontext.server.factory import create_server_app
+          from powercontext.server.settings import ServerSettings
+
+          @asynccontextmanager
+          async def authenticated(root):
+              token = token_urlsafe(36)
+              settings = ServerSettings(workspace=root, database={"kind":"sqlite","url":f"sqlite+aiosqlite:///{root/'test.db'}"},
+                  runtime={"artifact_processing_families":[]},auth={"enabled":True,"token":token},
+                  access={"mode":"enforced"},dashboard={"enabled":True},mcp={"enabled":False})
+              app = create_server_app(settings=settings)
+              async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                      base_url='http://testserver', headers={'Authorization':'Bearer '+token}) as client:
+                  yield app, client, token
 
           async def test(root):
-              async with _server(root) as (app, client, _):
-                  if not any(r.path == '/dashboard/static' for r in app.routes):
-                      mount_dashboard(app)
-                  client.headers['Authorization'] = 'Bearer admin'
+              async with authenticated(root) as (app, client, token):
                   scope = await _scope(client)
                   target = None
                   files = {"references/部署/检查清单.md": (b"check", 0o100644)}
@@ -79,7 +91,7 @@ jobs:
                               browser = await pw.chromium.launch()
                               try:
                                   ctx = await browser.new_context(accept_downloads=True, viewport={"width":1440, "height":1100})
-                                  await ctx.add_cookies([dict(name="powercontext_dashboard_token", value="admin", url=base)])
+                                  await ctx.add_cookies([dict(name="powercontext_dashboard_token", value=token, url=base)])
                                   page = await ctx.new_page()
                                   page.set_default_timeout(12000)
                                   url = base + "/dashboard/skill?" + urlencode(dict(scope=scope,artifact=target["artifact_id"],revision="2",lang="en"))
