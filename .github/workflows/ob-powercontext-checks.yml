@@ -1,0 +1,208 @@
+name: PowerContext isolated PR checks
+
+on:
+  push:
+    branches: [qa/ob-powercontext-checks]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ob-powercontext-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  node:
+    if: github.repository == 'CacinieP/powercontext' && github.ref == 'refs/heads/qa/ob-powercontext-checks'
+    name: PR ${{ matrix.pr }} (${{ matrix.suite }}, Node ${{ matrix.node }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        node: ["22.22.3", "24.15.0"]
+        suite: [pi, openclaw, dashboard]
+        include:
+          - suite: pi
+            pr: 3738
+            sha: 7660f519c9ef940ebb1951325d660c02874faa71
+            path: integrations/pi/plugins/powercontext
+          - suite: openclaw
+            pr: 3740
+            sha: fb339a137fea5be9278719f50fa743727e4f525b
+            path: integrations/openclaw/plugins/memory-powercontext
+          - suite: dashboard
+            pr: 3750
+            sha: 06b9fd9e9443e4d76bba048e21cca4a45606054a
+            path: plugins/knowledge-base/frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+      - name: Verify pinned source
+        env:
+          EXPECTED_HEAD: ${{ matrix.sha }}
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          node --version
+      - name: Plugin typecheck and full Vitest suite including loopback
+        if: matrix.suite != 'dashboard'
+        working-directory: ${{ matrix.path }}
+        run: |
+          npm install --prefix "$RUNNER_TEMP/qa-pnpm" --ignore-scripts --no-audit --no-fund pnpm@11.13.1
+          export PATH="$RUNNER_TEMP/qa-pnpm/node_modules/.bin:$PATH"
+          pnpm --version
+          pnpm install --frozen-lockfile
+          pnpm run typecheck
+          pnpm test
+      - name: Run comparison controller and verify committed assets
+        if: matrix.suite == 'dashboard'
+        working-directory: ${{ matrix.path }}
+        run: |
+          node --experimental-strip-types --test tests/retrievalCompare.test.mjs
+          npm ci --no-audit --no-fund
+          npm run build
+          git diff --exit-code -- ../ui
+
+  python:
+    if: github.repository == 'CacinieP/powercontext' && github.ref == 'refs/heads/qa/ob-powercontext-checks'
+    name: PR ${{ matrix.pr }} (${{ matrix.suite }}, Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        python: ["3.12", "3.13"]
+        suite: [gateway, sqlite]
+        include:
+          - suite: gateway
+            pr: 3742
+            sha: 60acfbcd8d0de3f6822b984dd7e1317265a4554e
+          - suite: sqlite
+            pr: 3747
+            sha: b04e2435ab94b90723ca5f0185ef7522848b1ea0
+          - suite: seekdb
+            python: "3.12"
+            pr: 3747
+            sha: b04e2435ab94b90723ca5f0185ef7522848b1ea0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          version: "0.10.12"
+          enable-cache: false
+      - name: Verify pinned source and install locked dependencies
+        id: deps
+        env:
+          EXPECTED_HEAD: ${{ matrix.sha }}
+          SUITE: ${{ matrix.suite }}
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          extras=()
+          if [[ "$SUITE" != gateway ]]; then
+            extras+=(--extra knowledge-base --extra knowledge-base-formats)
+          fi
+          if [[ "$SUITE" == seekdb ]]; then
+            extras+=(--extra seekdb)
+          fi
+          uv sync --locked --python "$(command -v python)" "${extras[@]}"
+          .venv/bin/python --version
+          echo "PYTHONPATH=$PWD/src:$PWD/scripts:$PWD/plugins/knowledge-base:$PWD" >> "$GITHUB_ENV"
+          echo "POWERCONTEXT_HOME=$RUNNER_TEMP/qa-home" >> "$GITHUB_ENV"
+      - name: Full gateway loop tests including the loopback HTTP server
+        if: matrix.suite == 'gateway'
+        run: |
+          .venv/bin/python -m pytest -q -rs tests/test_check_gateway_capture_loop.py tests/test_docs_remote_access_contract.py
+      - name: Embedding profile and SQLite regression tests
+        if: matrix.suite == 'sqlite'
+        run: |
+          .venv/bin/python -m pytest -q -rs tests/knowledge_base/test_embedding_models.py tests/knowledge_base/test_content_store.py tests/knowledge_base/test_identity_storage.py -k "not native"
+      - name: Check legacy deployment and profile pinning on the selected engine
+        if: matrix.suite != 'gateway'
+        env:
+          ENGINE: ${{ matrix.suite }}
+          HF_HUB_OFFLINE: "1"
+          PYTHONUNBUFFERED: "1"
+        run: |
+          .venv/bin/python - <<'PY'
+          import asyncio, os, tempfile
+          from contextlib import AsyncExitStack
+          from importlib.metadata import version
+          from pathlib import Path
+          from pc_knowledge_base.embedding import Embedding
+          from pc_knowledge_base.service import ApiError, KnowledgeBase
+          from pc_knowledge_base.store import Store
+          from powercontext.builtin.plugins.storage import SQLitePluginStorage, open_plugin_resources
+
+          async def check(root):
+              engine = os.environ["ENGINE"]
+              async with AsyncExitStack() as stack:
+                  if engine == "seekdb":
+                      from powercontext.builtin.persistence.seekdb.profile import SeekDBConfig, SeekDBProfile
+                      print("pylibseekdb", version("pylibseekdb"))
+                      assert version("pylibseekdb") == "1.4.0.post2"
+                      db = SeekDBConfig(path=root / "db")
+                      profile = await stack.enter_async_context(SeekDBProfile.open(db, tables=()))
+                      storage, _ = await open_plugin_resources(db, str(root), "qa-models", None, stack,
+                                                               connection_options=profile.connection_options)
+                  else:
+                      assert engine == "sqlite"
+                      storage = SQLitePluginStorage(root / "kb.db")
+                      stack.push_async_callback(storage.aclose)
+
+                  # These are real pinned profiles. No model download or inference in this check.
+                  original = Embedding("BAAI/bge-small-en-v1.5", root)
+                  changed = Embedding("BAAI/bge-small-zh-v1.5", root)
+                  assert (original.dimension, changed.dimension) == (384, 512)
+                  store = Store(storage, original.dimension)
+                  await store.initialize()
+                  await store.add_resource("existing", "scope", "settings", {"embedding_profile": original.profile}, "space")
+                  key = ("deployment", "deployment", "embedding-profile-v1")
+                  previous = KnowledgeBase(None, store, None, original)
+                  other = KnowledgeBase(None, store, None, changed)
+                  for phase in ("legacy", "pinned"):
+                      try:
+                          await other._require_deployment_profile()
+                      except ApiError as error:
+                          assert error.status == 409 and "Embedding profile changed" in str(error)
+                      else:
+                          raise AssertionError(f"{phase} accepted a conflicting profile")
+                      if phase == "legacy":
+                          assert await store.resource(*key) is None
+                      await previous._require_deployment_profile()
+                      assert (await store.resource(*key))["value"]["embedding_profile"] == original.profile
+                      assert (await store.resource("existing", "scope", "settings"))["value"]["embedding_profile"] == original.profile
+                      print(engine, phase, "mismatch rejected with 409, original profile accepted and preserved")
+
+          with tempfile.TemporaryDirectory(prefix="pcqa-", dir="/tmp") as tmp:
+              asyncio.run(check(Path(tmp)))
+          PY
+      - name: Native SeekDB index migration and retrieval without skips
+        if: "!cancelled() && matrix.suite == 'seekdb' && steps.deps.outcome == 'success'"
+        run: |
+          workdir=$(mktemp -d /tmp/pcsql.XXXXXXXX)
+          export POWERCONTEXT_TEST_KB_SQL="{\"kind\":\"seekdb\",\"path\":\"$workdir/db\"}"
+          .venv/bin/python -m pytest -q -rs tests/knowledge_base/test_sql_backends.py --junitxml="$RUNNER_TEMP/native.xml"
+          .venv/bin/python - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+          cases = list(ElementTree.parse(Path(os.environ["RUNNER_TEMP"]) / "native.xml").iter("testcase"))
+          assert len(cases) == 3 and all(case.find("skipped") is None for case in cases)
+          PY
