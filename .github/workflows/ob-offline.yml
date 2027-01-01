@@ -1,0 +1,156 @@
+name: PowerContext offline regression evidence
+on:
+  push:
+    branches: [qa/ob-offline]
+permissions:
+  contents: read
+jobs:
+  verify:
+    name: PR ${{ matrix.pr }} / ${{ matrix.suite }}
+    if: github.repository == 'CacinieP/powercontext' && github.event.repository.private == false && github.ref == 'refs/heads/qa/ob-offline'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 3737
+            suite: MCP catalog export and offline preview
+            sha: 3f2b2b4adff064db583671440c20a20a588b943d
+            tests: tests/test_mcp_catalog_report.py
+          - pr: 3743
+            suite: SQLite receipt capture and offline replay
+            sha: 1d5b3757d51633ff0fca12a877c7a1956c338f2c
+            tests: evaluation/memory/receipt_selection_report/tests
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Verify pinned checkout and install locked dependencies
+        env:
+          EXPECTED: ${{ matrix.sha }}
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git rev-parse HEAD
+          uv sync --frozen --extra server --extra cli
+          .venv/bin/python --version
+          work=$(mktemp -d "$RUNNER_TEMP/offline.XXXXXXXX")
+          {
+            echo "OUT=$work"
+            echo "POWERCONTEXT_HOME=$work/home"
+            echo "PYTHONPATH=$PWD/src:$PWD/scripts:$PWD"
+            echo "PYTHONDONTWRITEBYTECODE=1"
+            echo "NO_PROXY=127.0.0.1,localhost"
+          } >> "$GITHUB_ENV"
+      - name: Run targeted regression tests
+        env:
+          TEST_PATH: ${{ matrix.tests }}
+        run: .venv/bin/python -m pytest -q --tb=short "$TEST_PATH"
+      - name: Export the live in-process FastMCP catalog and check both previews
+        if: matrix.pr == 3737
+        run: |
+          set -euo pipefail
+          umask 077
+          .venv/bin/python scripts/mcp_catalog.py --output "$OUT/full.json"
+          .venv/bin/python scripts/mcp_catalog.py --without-handoff-report --output "$OUT/no-handoff.json"
+          .venv/bin/python -I -S - <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          folder = Path(os.environ["OUT"])
+          def size(obj):
+              return len(json.dumps(obj,ensure_ascii=False,separators=(",",":")).encode())
+          catalogs = []
+          for name in ("full", "no-handoff"):
+              path = folder / (name + ".json")
+              raw = path.read_bytes()
+              tools = json.loads(raw)["result"]["tools"]
+              catalogs.append(tools)
+              assert tools and len({t["name"] for t in tools}) == len(tools)
+              cmd = [sys.executable,"-I","-S","scripts/mcp_catalog_report.py",str(path)]
+              if name == "full":
+                  cmd += ["--exclude","get_handoff_report"] * 2
+              report = json.loads(subprocess.check_output(cmd + ["--format","json"]))
+              text = subprocess.check_output(cmd + ["--format","text"],text=True)
+              assert path.read_bytes() == raw
+              assert report["tool_count"] == len(tools) and report["total_bytes"] == size(tools)
+              assert report["token_estimate"]["estimated_tokens"] == (size(tools)+3)//4
+              assert f"Total bytes: {size(tools)}" in text and f"Tool count: {len(tools)}" in text
+              ranking = sorted([(-size(t),t["name"]) for t in tools])[:10]
+              assert [(-t["bytes"],t["name"]) for t in report["largest_tools"]] == ranking
+              assert all(t.get("description","") not in text and t["description"] not in str(report)
+                         for t in tools if len(t.get("description") or "") > 50)
+              if name == "full":
+                  preview = report["exclusion_preview"]
+              print(name, "actual tools",len(tools),"compact UTF-8 bytes",size(tools))
+          full, reduced = catalogs
+          assert [t for t in full if t["name"] != "get_handoff_report"] == reduced
+          assert preview["removed_count"] == 1 and preview["retained_count"] == len(reduced)
+          assert preview["retained_bytes"] == size(reduced)
+          assert preview["byte_diff"] == size(full) - size(reduced) > 0
+          print("PASS independent top 10, text/JSON size and exclusions matched both real exports.",
+                "Byte delta",preview["byte_diff"],"inputs unchanged")
+          PY
+      - name: Capture synthetic receipts on loopback SQLite and replay after the Server exits
+        if: matrix.pr == 3743
+        run: |
+          set -euo pipefail
+          umask 077
+          .venv/bin/python -m evaluation.memory.receipt_selection_report.capture_demo --output-dir "$OUT/capture" > "$OUT/capture.log"
+          echo "Local SQLite capture finished. Starting isolated standard-library replay."
+          .venv/bin/python -I -S - <<'PY'
+          import json, os, runpy, sys
+          from pathlib import Path
+          out = Path(os.environ["OUT"])
+          paths = [out/"capture"/f"window-{i}.jsonl" for i in (1,2)]
+          raw = [p.read_bytes() for p in paths]
+          def offline(event,args):
+              if event in ("socket.connect","socket.bind"):
+                  raise RuntimeError("offline analysis attempted network I/O")
+          sys.addaudithook(offline)
+          sys.path.insert(0,str(Path.cwd()))
+          module = "evaluation.memory.receipt_selection_report"
+          def replay(tag):
+              j, md = out/(tag+".json"), out/(tag+".md")
+              sys.argv = [module,*map(str,paths),"--json-out",str(j),"--markdown-out",str(md)]
+              try:
+                  runpy.run_module(module,run_name="__main__")
+              except SystemExit as e:
+                  assert e.code == 0
+              return j.read_bytes(), md.read_bytes()
+          first = replay("a")
+          assert first == replay("b") and raw == [p.read_bytes() for p in paths]
+          report = json.loads(first[0])
+          assert len(report["windows"]) == 2 and report["comparison"]["entries"]
+          ids, revisions = set(), {}
+          for index, (lines, window) in enumerate(zip(raw, report["windows"]), 1):
+              rows = [json.loads(s)["receipt"] for s in lines.splitlines()]
+              assert len(rows) == window["measured_requests"] == (3 if index == 1 else 2)
+              assert window["empty_atomic_requests"] == (1 if index == 1 else 0)
+              picks = []
+              for row in rows:
+                  assert row["receipt_id"] not in ids
+                  ids.add(row["receipt_id"])
+                  for item in row["selected"]:
+                      if item["kind"] != "atomic-memory":
+                          continue
+                      artifact = item["artifact_address"]["artifact"]
+                      revisions.setdefault(artifact["artifact_id"],set()).add((index,artifact["revision"]))
+                      picks.append(item)
+              total = sum(item["rendered_bytes"] for item in picks)
+              assert total == window["total_rendered_bytes"] > 0 and len(picks) == window["total_selections"]
+              assert f"Total rendered bytes: {total} B" in first[1].decode()
+              print("Window",index,"requests",len(rows),"selections",len(picks),"rendered bytes",total)
+          assert any({(1,1),(2,2)} <= revs for revs in revisions.values())
+          changes = sum(row["delta_rendered_bytes"] for row in report["comparison"]["entries"])
+          one, two = report["windows"]
+          assert changes == two["total_rendered_bytes"] - one["total_rendered_bytes"]
+          print("PASS 5 distinct receipts, valid empty selection, revision 1 to 2 and deterministic JSON/Markdown.",
+                "Byte delta",changes,"inputs unchanged")
+          PY
