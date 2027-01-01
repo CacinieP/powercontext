@@ -18,10 +18,10 @@ jobs:
       matrix:
         include:
           - pr: 3741
-            revision: 600ebdac1b74884fd867855aa0b7dff9ebd500c4
+            revision: cf48f24f23363d41eb2fa0b05740354270d4f596
             test: ui/tests/topbar-space-search.test.tsx
           - pr: 3751
-            revision: 2950b7cde869942f6df0ed1f61eac30649b856eb
+            revision: 0c2325ddf6ed8e10c970bab235054f3559535dfc
             test: ui/tests/memory-retry.test.tsx
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
