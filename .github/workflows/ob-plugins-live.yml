@@ -1,0 +1,255 @@
+name: PowerContext isolated native hosts
+
+on:
+  push:
+    branches: [qa/ob-plugins-live]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ob-plugins-live-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host:
+    if: github.repository == 'CacinieP/powercontext' && github.event.repository.private == false && github.ref == 'refs/heads/qa/ob-plugins-live'
+    name: PR ${{ matrix.pr }} / ${{ matrix.host }} with local PowerContext
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 3738
+            host: pi
+            sha: 7660f519c9ef940ebb1951325d660c02874faa71
+            plugin: integrations/pi/plugins/powercontext
+          - pr: 3740
+            host: openclaw
+            sha: fb339a137fea5be9278719f50fa743727e4f525b
+            plugin: integrations/openclaw/plugins/memory-powercontext
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: "24.15.0"
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e
+        with:
+          version: "0.10.12"
+          enable-cache: false
+      - name: Check reviewed source and install dependencies
+        env:
+          EXPECTED_HEAD: ${{ matrix.sha }}
+          PLUGIN: ${{ matrix.plugin }}
+          HOST: ${{ matrix.host }}
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          uv sync --locked --python "$(command -v python)"
+          npm install --prefix "$RUNNER_TEMP/qa-pnpm" --ignore-scripts --no-audit --no-fund pnpm@11.13.1
+          export PATH="$RUNNER_TEMP/qa-pnpm/node_modules/.bin:$PATH"
+          node -v
+          pnpm --dir "$PLUGIN" install --frozen-lockfile
+          if [[ "$HOST" == pi ]]; then
+            node -e 'const v = require("./" + process.env.PLUGIN + "/node_modules/@earendil-works/pi-coding-agent/package.json").version; console.log("Pi", v); require("node:assert/strict").equal(v, "0.82.1")'
+          else
+            pnpm --dir "$PLUGIN" run build
+            npm install --prefix "$RUNNER_TEMP/qa-openclaw" --ignore-scripts --no-audit --no-fund openclaw@2026.8.1
+            test -x "$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw"
+            node -e 'const v = require(process.env.RUNNER_TEMP + "/qa-openclaw/node_modules/openclaw/package.json").version; console.log("OpenClaw", v); require("node:assert/strict").equal(v, "2026.8.1")'
+          fi
+          git diff --exit-code
+      - name: Prepare Pi RPC regression in the disposable checkout
+        if: matrix.host == 'pi'
+        run: |
+          cat > tests/e2e/test_qa_pi.py <<'PY'
+          import asyncio
+          import json
+          import threading
+          import time
+
+          from fastapi import Request
+          from tests.e2e import test_pi_service_chain as chain
+          from tests.e2e.test_pi_service_chain import pi_stack
+
+
+          def test_pi_paused_input_during_auto_compaction(monkeypatch, request):
+              # Hold the local model's next reply, leaving Pi and the extension untouched.
+              waiting, release = threading.Event(), threading.Event()
+
+              class GatedModel(chain.HostModelFixture):
+                  armed = False
+
+                  async def complete(self, request: Request):
+                      body = await request.json()
+                      if self.armed and body["model"] != "memory-fixture":
+                          self.armed = False
+                          waiting.set()
+                          assert await asyncio.to_thread(release.wait, 60), "summary gate timed out"
+                      return await super().complete(request)
+
+              monkeypatch.setattr(chain, "HostModelFixture", GatedModel)
+              stack = request.getfixturevalue("pi_stack")
+              a, b, c = "Synthetic release A on Wednesday.", "Tentative B on Thursday?", "Confirmed C on Friday."
+              stack.model.streamed_prompt_tokens = 63000
+              host = stack.open(POWERCONTEXT_PI_REQUEST_TIMEOUT_MS="15000", POWERCONTEXT_PI_HTTP_BUDGET_MS="30000")
+
+              def capture(command, paused):
+                  start = len(host.events)
+                  host.request("prompt", message="/pc capture " + command)
+                  notices = [e for e in host.events[start:] if e.get("type") == "extension_ui_request"
+                             and e.get("method") == "notify" and '"paused"' in e.get("message", "")]
+                  assert notices and json.loads(notices[-1]["message"])["paused"] is paused
+
+              def wait_event(kind):
+                  deadline = time.monotonic() + 60
+                  while True:
+                      event = host.next(deadline)
+                      if event.get("type") == "response":
+                          assert event["success"], "Pi rejected the submitted input"
+                      if event.get("type") == kind:
+                          return event
+
+              try:
+                  assert host.request("get_state")["autoCompactionEnabled"] is False
+                  sid = host.prompt(a)
+                  assert stack.sources() == [a]
+                  stack.model.streamed_prompt_tokens = 64
+                  capture("pause", True)
+                  host.request("set_auto_compaction", enabled=True)
+                  stack.model.armed = True
+                  start = len(host.events)
+                  host.send({"id": "held-input", "type": "prompt", "message": b})
+                  assert wait_event("compaction_start")["reason"] == "threshold"
+                  assert waiting.wait(30), "the local summarizer did not run"
+                  assert host.request("get_state")["isCompacting"]
+                  capture("resume", False)
+                  assert host.request("get_state")["isCompacting"]
+                  release.set()
+                  result = wait_event("compaction_end")
+                  assert not result["aborted"] and result["result"]["summary"]
+                  wait_event("agent_end")
+                  assert any(e.get("id") == "held-input" and e.get("success") for e in host.events[start:])
+                  assert stack.sources() == [a]
+                  assert host.prompt(c) == sid
+              finally:
+                  release.set()
+                  host.close()
+
+              queries = [r["request"]["query"] for r in stack.wire.records if r["path"] == "/v1/context/prepare"]
+              posts = [r["request"]["content"] for r in stack.wire.arrivals if r["path"] == "/v1/sources/content"]
+              assert queries == [a, b, c]
+              assert posts == stack.sources() == [a, c]
+              print("Pi RPC auto-compaction held during resume. Recall A,B,C. Source requests and SQLite A,C only.")
+          PY
+      - name: Prepare OpenClaw Gateway regression in the disposable checkout
+        if: matrix.host == 'openclaw'
+        run: |
+          cat > tests/e2e/test_qa_openclaw.py <<'PY'
+          import time
+
+          from tests.e2e.test_openclaw_service_chain import FACT, openclaw_stack
+
+          CLOCK = ("Current time: Thursday, December 31st, 2026 - 5:40 PM (Asia/Shanghai)\n"
+                   "Reference UTC: 2026-12-31 09:40 UTC")
+          PREFIX = "HEARTBEAT_OK\n[Thu 2026-12-31 09:40 UTC] "
+
+
+          def source_requests(stack):
+              return [r["request"]["content"] for r in stack.wire.arrivals if r["path"] == "/v1/sources/content"]
+
+
+          def test_gateway_filters_operational_turns(openclaw_stack):
+              stack = openclaw_stack
+              coffee = "I only drink unsweetened coffee."
+              quoted = "Translate “start\nHEARTBEAT_OK\nend”"
+              prose = "Current time: a discussion of relativity"
+              standalone = "Reference UTC: 2026-12-31 09:40 UTC"
+              cases = [
+                  (PREFIX + coffee, coffee),
+                  ("HEARTBEAT_OK", None),
+                  ("NO_REPLY", None),
+                  ("[OpenClaw heartbeat poll]", None),
+                  (quoted, quoted),
+                  (prose, prose),
+                  (CLOCK, None),
+                  (standalone, standalone),
+              ]
+              kept = []
+              with stack.open() as gateway:
+                  for text, expected in cases:
+                      offset = len(stack.queries())
+                      gateway.turn("review", text)
+                      # Also require proof that the plugin saw turns that should produce no Source.
+                      assert any(text in q for q in stack.queries()[offset:]), "missing prompt preparation"
+                      if expected is not None:
+                          kept.append(expected)
+                          stack.wait_for_sources(kept)
+              assert source_requests(stack) == stack.sources() == ["User: " + item for item in kept]
+              print("OpenClaw Gateway: all eight turns reached recall. Four exact requests and stored Sources.")
+              print("Mixed timestamp removed. Multiline quote, clock prose and standalone UTC reference preserved.")
+
+
+          def test_gateway_filters_both_checkpoint_and_end(openclaw_stack):
+              stack = openclaw_stack
+              # Same in-session mode and usage threshold as the repository's checkpoint acceptance test.
+              stack.config["agents"]["defaults"]["compaction"] = {"mode": "default"}
+              stack.config["models"]["providers"]["fixture"]["models"][0]["contextWindow"] = 32000
+              stack.model.streamed_prompt_tokens = 31000
+              text = PREFIX + FACT + "\n" + CLOCK
+              expected = "User: " + FACT
+              with stack.open() as gateway:
+                  gateway.turn("compact", text)
+                  deadline = time.monotonic() + 30
+                  while len(stack.sources()) < 2 or FACT not in stack.memories():
+                      assert time.monotonic() < deadline, "no checkpoint and turn capture before shutdown"
+                      time.sleep(0.1)
+                  assert any(text in q for q in stack.queries())
+                  assert stack.records("/v1/memory/flush"), "checkpoint did not flush"
+              writes = stack.records("/v1/sources/content")
+              assert len({w["request"]["source_id"] for w in writes}) >= 2
+              assert set(source_requests(stack)) == set(stack.sources()) == {expected}
+              print("OpenClaw Gateway: distinct checkpoint and turn captures, no host envelope or clock in either.")
+              print("Source requests:", len(writes), "stored Sources:", len(stack.sources()), "memory readback passed.")
+          PY
+      - name: Run focused acceptance against loopback services only
+        shell: bash
+        env:
+          HOST: ${{ matrix.host }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/qa-home"
+          if [[ "$HOST" == pi ]]; then
+            sanity="tests/e2e/test_pi_service_chain.py::test_pi_prompt_is_recalled_in_a_later_pi_session"
+            expected=2
+          else
+            sanity="tests/e2e/test_openclaw_service_chain.py::test_openclaw_prompt_is_recalled_in_a_later_session"
+            expected=3
+          fi
+          # Bring up loopback only in a fresh process-local network namespace.
+          # Drop to the original runner UID before executing any checkout or package code.
+          sudo /usr/bin/unshare --net -- /bin/bash -euc '
+            /usr/sbin/ip link set lo up
+            exec /usr/bin/setpriv --reuid="$1" --regid="$2" --clear-groups --no-new-privs -- "${@:3}"
+          ' -- "$(id -u)" "$(id -g)" /usr/bin/env -i \
+            PATH="$PATH" HOME="$RUNNER_TEMP/qa-home" LANG=C.UTF-8 NO_PROXY=localhost,127.0.0.1 \
+            PYTHONPATH="$PWD/src:$PWD/scripts:$PWD" POWERCONTEXT_HOME="$RUNNER_TEMP/qa-home/pc" \
+            POWERCONTEXT_TEST_PI_HOST=1 OPENCLAW_CLI_BIN="$RUNNER_TEMP/qa-openclaw/node_modules/.bin/openclaw" \
+            .venv/bin/python -m pytest -v -s --tb=short -p no:cacheprovider \
+              --basetemp="$RUNNER_TEMP/qa-fixture" --junitxml="$RUNNER_TEMP/qa.xml" \
+              "tests/e2e/test_qa_${HOST}.py" "$sanity"
+          python - "$RUNNER_TEMP/qa.xml" "$expected" <<'PY'
+          import sys
+          from xml.etree import ElementTree
+          tests = list(ElementTree.parse(sys.argv[1]).iter("testcase"))
+          assert len(tests) == int(sys.argv[2]) and all(t.find("skipped") is None for t in tests)
+          print(len(tests), "cases passed, none skipped")
+          PY
