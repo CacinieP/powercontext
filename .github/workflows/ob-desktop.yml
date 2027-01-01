@@ -1,0 +1,112 @@
+name: PowerContext Linux desktop verification
+
+on:
+  push:
+    branches: [qa/ob-desktop-native]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'CacinieP/powercontext'
+    name: Linux Tauri and SQLite (${{ matrix.pr }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 3741
+            revision: 600ebdac1b74884fd867855aa0b7dff9ebd500c4
+            test: ui/tests/topbar-space-search.test.tsx
+          - pr: 3751
+            revision: 2950b7cde869942f6df0ed1f61eac30649b856eb
+            test: ui/tests/memory-retry.test.tsx
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source revision and Server version baseline
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          git fetch --no-tags https://github.com/oceanbase/powercontext.git refs/tags/powercontext-v1.0.0:refs/tags/powercontext-v1.0.0
+          test "$(git rev-parse refs/tags/powercontext-v1.0.0)" = ec97efba5f26fc972e9d8bf5027d8233acab3ca1
+      - name: Install Linux desktop and WebKit test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential dbus-x11 gnome-keyring \
+            libayatana-appindicator3-dev libgtk-3-dev libsecret-1-dev libssl-dev libwebkit2gtk-4.1-dev \
+            librsvg2-dev libxdo-dev openjdk-17-jre-headless pkg-config webkit2gtk-driver \
+            xvfb xauth fonts-noto-cjk
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.10.12'
+          enable-cache: false
+          download-from-astral-mirror: false
+      - name: Build isolated Server wheel and native Rust adapter
+        run: |
+          uv sync --locked --python 3.12
+          uv build --wheel --out-dir desktop/.artifacts/server-wheel
+          cd desktop
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --example server_probe
+      - name: Run native adapter against four real SQLite Server fixtures
+        run: uv run --no-sync python desktop/tests/real_server.py
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.14.1'
+          package-manager-cache: false
+      - name: Run targeted UI unit tests and build production web assets
+        working-directory: desktop
+        run: |
+          npm install --global pnpm@11.13.1
+          pnpm install --frozen-lockfile
+          node scripts/prepare-openapi-generator.mjs
+          pnpm exec vitest run "${{ matrix.test }}"
+          pnpm build
+      - name: Run native Rust suite and build Tauri with embedded assets
+        working-directory: desktop
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          pnpm ipc:check
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin powercontext-desktop
+          cargo install --locked tauri-driver --version '=2.2.0'
+      - name: Exercise Tauri and WebKit under Xvfb with a fresh SQLite Server
+        timeout-minutes: 8
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+        run: |
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/desktop-runtime.XXXXXX")"
+          xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- .venv/bin/python -u - <<'PY'
+          import json, os, sys, tempfile
+          from pathlib import Path
+          sys.path.insert(0, "desktop/tests")
+          from installed_linux_ui import isolated_server, run_ui, seed_profile
+
+          binary = Path("desktop/src-tauri/target/debug/powercontext-desktop").resolve(strict=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              env = dict(os.environ)
+              for key in ("DATA", "CONFIG", "CACHE", "STATE"):
+                  env[f"XDG_{key}_HOME"] = str(root / key)
+              seed_profile(root / "DATA")
+              report = {}
+              with isolated_server() as (server, scope, digest):
+                  print("Xvfb source build, not installed GNOME qualification. Server wheel SHA256", digest)
+                  try:
+                      run_ui(binary, env, root / "ui", report, server=server, scope=scope)
+                  finally:
+                      print(json.dumps({k: report.get(k) for k in ("stage", "page", "workflow", "result")}))
+                  assert report["result"] == "passed" and report["workflow"]["saveSearchExactRead"]
+          PY
