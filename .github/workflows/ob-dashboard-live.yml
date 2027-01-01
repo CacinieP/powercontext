@@ -1,0 +1,235 @@
+name: PowerContext authenticated Dashboard browser checks
+on:
+  push:
+    branches: [qa/ob-dashboard-live]
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.repository == 'CacinieP/powercontext' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    name: PR ${{ matrix.pr }} Chromium
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pr: 3744, sha: 'fc9bb91f60db21d63517188a12e1fc431d5a9adb'}
+          - {pr: 3745, sha: '74699ff8c92b2bee1b13f47ac286e6a64336ef8f'}
+          - {pr: 3746, sha: 'f5475df0c8cec1b9f9c14daed91aa60b030ed661'}
+          - {pr: 3749, sha: '6d9367e2cdf7f2c76155292ce8eaa1af3e9ac08f'}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Prepare the PR under test
+        run: |
+          git rev-parse HEAD
+          uv sync --frozen --no-dev --extra server --group website-tests
+          uv pip install 'pytest>=9,<10'
+          .venv/bin/python -m playwright install chromium
+      - name: Run a real browser against the loopback Dashboard with synthetic SQLite data
+        env:
+          CASE: ${{ matrix.pr }}
+          POWERCONTEXT_HOME: ${{ runner.temp }}/pc
+        run: |
+          .venv/bin/python -u - <<'PY'
+          import asyncio
+          import base64
+          import io
+          import socket
+          import tempfile
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import urlencode, urlparse, parse_qs
+
+          from playwright.async_api import async_playwright, expect
+          import uvicorn
+          from tests.e2e.test_access_control_regressions import _scope
+          import os
+          N=int(os.environ["CASE"])
+          from contextlib import asynccontextmanager
+          from secrets import token_urlsafe
+          import httpx
+          from powercontext.server.factory import create_server_app
+          from powercontext.server.settings import ServerSettings
+
+          @asynccontextmanager
+          async def authenticated(root):
+              token = token_urlsafe(36)
+              settings = ServerSettings(workspace=root, database={"kind":"sqlite","url":f"sqlite+aiosqlite:///{root/'test.db'}"},
+                  runtime={"artifact_processing_families":[]},auth={"enabled":True,"token":token},
+                  access={"mode":"enforced"},dashboard={"enabled":True},mcp={"enabled":False})
+              app = create_server_app(settings=settings)
+              async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                      base_url='http://testserver', headers={'Authorization':'Bearer '+token}) as client:
+                  yield app, client, token
+
+          async def test(root):
+              async with authenticated(root) as (app, client, token):
+                  scope = await _scope(client)
+                  async def remember(text):
+                      res = await client.post("/v1/memory/remember", json=dict(scope_id=scope,kind="constraint",text=text))
+                      assert res.status_code == 200, res.status_code
+                      return res.json()["records"][0]["artifact"]["artifact_id"]
+                  if N==3746:
+                      artifact=await remember("Release steps for this project: verify CI checks, tag the release candidate, update release notes, run database backup checks, execute canary rollout, and monitor error budgets before promoting traffic to 100%. " * 8)
+                  else:
+                      artifact=await remember("This project requires Python 3.11.\n用于本地测试。")
+                      other=await remember("This project requires Python 3.12.\n用于本地测试。")
+                  if N==3744:
+                      from powercontext.builtin.runtime import CaptureSource
+                      async def capture(index):
+                          await app.state.application.sources.for_scope(scope).capture(CaptureSource(source_id=str(index),content="fixture",metadata={}))
+                      await capture(10)
+                      await capture(11)
+                  if N==3745:
+                      from tests.test_dashboard_startup_selection import _bootstrap, _item_ids
+                      tags=f"/v1/scopes/{scope}/artifacts/atomic-memory/{artifact}/tags"
+                      current=await client.get(tags)
+                      saved=await client.put(tags,json={"tags":["testing"]},headers={"If-Match":current.headers["ETag"]})
+                      assert saved.status_code==200
+                      async def included(key):
+                          return artifact in _item_ids(await _bootstrap(client,scope,key))
+                      assert not await included("evt-before-001")
+                  with socket.socket() as sock:
+                      sock.bind(("127.0.0.1", 0))
+                      base = "http://127.0.0.1:" + str(sock.getsockname()[1])
+                      uv = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="warning", access_log=False))
+                      process = asyncio.create_task(uv.serve(sockets=[sock]))
+                      try:
+                          while not uv.started:
+                              if process.done():
+                                  await process
+                                  raise RuntimeError("server failed")
+                              await asyncio.sleep(0.05)
+                          async with async_playwright() as pw:
+                              browser = await pw.chromium.launch()
+                              try:
+                                  ctx = await browser.new_context(accept_downloads=True, viewport={"width":1440, "height":1100})
+                                  await ctx.add_cookies([dict(name="powercontext_dashboard_token", value=token, url=base)])
+                                  page = await ctx.new_page()
+                                  page.set_default_timeout(12000)
+                                  loc = page.locator
+                                  params = dict(scope=scope,lang="en")
+                                  if N!=3746:
+                                      params.update(artifact=artifact,revision=1)
+                                  url = base + ("/dashboard/context-preview?" if N==3746 else "/dashboard/notes?") + urlencode(params)
+                                  resp = await page.goto(url)
+                                  assert resp.status==200 and await page.evaluate("typeof htmx !== 'undefined'")
+                                  if N==3746:
+                                      await ctx.grant_permissions(["clipboard-read","clipboard-write"],origin=base)
+                                      query=loc("[data-preview-query]")
+                                      submit=loc("[data-preview-submit]")
+                                      await query.fill("How do we release this project?")
+                                      held, release, done = asyncio.Event(), asyncio.Event(), asyncio.Event()
+                                      async def delay(route):
+                                          assert route.request.method=="POST"
+                                          response=await route.fetch()
+                                          assert response.status==200
+                                          held.set()
+                                          await release.wait()
+                                          try:
+                                              await route.fulfill(response=response)
+                                          finally:
+                                              done.set()
+                                      await page.route("**/dashboard/context-preview",delay,times=1)
+                                      await submit.click()
+                                      await asyncio.wait_for(held.wait(),timeout=10)
+                                      await query.fill("Edited during first request")
+                                      release.set()
+                                      await asyncio.wait_for(done.wait(),timeout=10)
+                                      await expect(loc("[data-preview-result]")).to_be_hidden()
+                                      await expect(submit).to_be_enabled()
+                                      await expect(loc("[data-preview-copy]")).to_be_hidden()
+                                      print("First response held across edit, stale result and copy hidden")
+                                      await query.fill("How do we release this project?")
+                                      for budget in (4096,512):
+                                          await loc("[data-preview-budget]").fill(str(budget))
+                                          async with page.expect_response(lambda r: r.url.endswith("/dashboard/context-preview") and r.request.method=="POST") as res:
+                                              await submit.click()
+                                          response=await res.value
+                                          assert response.status==200 and response.request.resource_type=="fetch"
+                                          data=await response.json()
+                                          assert data["requested_max_bytes"]==budget
+                                          print("preview",budget,"bytes",data["content_bytes"],"outcome",data["outcome"])
+                                          await expect(loc("[data-preview-result]")).to_be_visible()
+                                          if budget==4096:
+                                              assert data["content"]
+                                              await loc("[data-preview-copy]").click()
+                                              copied=await page.evaluate("navigator.clipboard.readText()")
+                                              assert copied==data["content"]
+                                              print("Exact clipboard text matched response")
+                                          else:
+                                              assert data["content_bytes"]<=512
+                                      assert page.url==url
+                                  elif N==3749:
+                                      find=loc("[data-similar-find]:visible")
+                                      await find.click()
+                                      compare=loc("[data-similar-list]:visible button").first
+                                      await compare.click()
+                                      await expect(loc("[data-similar-diff-body]:visible tr").first).to_be_visible()
+                                      assert await loc("[data-similar-list] a").count()>=1
+                                      await ctx.clear_cookies()
+                                      async with page.expect_response(lambda r: "/dashboard/notes/similar?" in r.url) as response:
+                                          await find.click()
+                                      status=(await response.value).status
+                                      assert status==401, status
+                                      await expect(loc("[data-similar-list] a")).to_have_count(0)
+                                      await expect(loc("[data-similar-diff-body] tr")).to_have_count(0)
+                                      await expect(loc("[data-similar-compare]:visible")).to_have_count(0)
+                                      assert await loc("[data-similar-memories]").count()==2
+                                      print("Found and compared two memories. Cookie removal produced 401 and cleared both layouts")
+                                  elif N==3745:
+                                      for action, expected in (("added",True),("removed",False)):
+                                          await loc("[data-startup-confirm]:visible summary").click()
+                                          async with page.expect_response(lambda r: "/dashboard/notes/startup-selection" in r.url and r.request.method=="POST") as response:
+                                              await loc("[data-startup-submit]:visible").click()
+                                          redirect=await response.value
+                                          assert redirect.status==303 and "startup_result="+action in redirect.headers["location"], redirect.status
+                                          await page.wait_for_url("**/*startup_result="+action+"*")
+                                          await page.reload()
+                                          assert await included("evt-"+action+"-001")==expected
+                                          assert "testing" in (await client.get(tags)).json()["tags"]
+                                          print("After",action,"303, ordinary tag preserved, in fresh session bootstrap",expected)
+                                  elif N==3744:
+                                      track=loc("[data-batch-track]")
+                                      refresh=loc("[data-processing-refresh]")
+                                      await expect(track).to_be_enabled()
+                                      async def unavailable(route):
+                                          await route.fulfill(status=503,body="unavailable")
+                                      await page.route("**/dashboard/artifact-processing-status?*",unavailable,times=1)
+                                      await refresh.click()
+                                      await expect(refresh).to_be_enabled()
+                                      await expect(track).to_be_disabled()
+                                      await refresh.click()
+                                      await expect(track).to_be_enabled()
+                                      await track.click()
+                                      target=loc("[data-batch-target]")
+                                      await expect(target).to_be_visible()
+                                      before=int(await target.inner_text())
+                                      await capture(12)
+                                      await refresh.click()
+                                      await expect(loc("[data-batch-head]")).to_have_text(str(before+1))
+                                      await expect(target).to_have_text(str(before))
+                                      choice=loc('a[href*="artifact='+other+'"]:visible').first
+                                      await choice.click()
+                                      await page.wait_for_url("**/*artifact="+other+"*")
+                                      await expect(target).to_have_text(str(before))
+                                      await expect(loc("[data-batch-head]")).to_have_text(str(before+1))
+                                      print("503 blocked start, successful refresh restored it. Target",before,"head",before+1,"after same-scope navigation")
+                                  print("PASS browser",browser.version,"PR",N)
+                              finally:
+                                  await browser.close()
+                      finally:
+                          uv.should_exit = True
+                          await process
+
+          with tempfile.TemporaryDirectory() as tmp:
+              asyncio.run(test(Path(tmp)))
+          PY
