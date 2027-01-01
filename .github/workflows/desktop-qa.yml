@@ -1,0 +1,314 @@
+name: PowerContext Linux desktop edge cases
+
+on:
+  push:
+    branches: [qa/ob-desktop-edges]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'CacinieP/powercontext'
+    name: Linux Tauri and SQLite (${{ matrix.pr }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - pr: 3741
+            revision: cf48f24f23363d41eb2fa0b05740354270d4f596
+            test: ui/tests/topbar-space-search.test.tsx
+          - pr: 3751
+            revision: 0c2325ddf6ed8e10c970bab235054f3559535dfc
+            test: ui/tests/memory-retry.test.tsx
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      PR_NUMBER: ${{ matrix.pr }}
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.revision }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check source revision and Server version baseline
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          git fetch --no-tags https://github.com/oceanbase/powercontext.git refs/tags/powercontext-v1.0.0:refs/tags/powercontext-v1.0.0
+          test "$(git rev-parse refs/tags/powercontext-v1.0.0)" = ec97efba5f26fc972e9d8bf5027d8233acab3ca1
+      - name: Install Linux desktop and WebKit test dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential dbus-x11 gnome-keyring \
+            libayatana-appindicator3-dev libgtk-3-dev libsecret-1-dev libssl-dev libwebkit2gtk-4.1-dev \
+            librsvg2-dev libxdo-dev openjdk-17-jre-headless pkg-config webkit2gtk-driver \
+            xvfb xauth fonts-noto-cjk
+          rustup toolchain install 1.95.0 --profile minimal --component rustfmt --component clippy
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.10.12'
+          enable-cache: false
+          download-from-astral-mirror: false
+      - name: Build isolated Server wheel and native Rust adapter
+        run: |
+          uv sync --locked --python 3.12
+          uv build --wheel --out-dir desktop/.artifacts/server-wheel
+          cd desktop
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --example server_probe
+      - name: Run native adapter against four real SQLite Server fixtures
+        run: uv run --no-sync python desktop/tests/real_server.py
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.14.1'
+          package-manager-cache: false
+      - name: Run targeted UI unit tests and build production web assets
+        working-directory: desktop
+        run: |
+          npm install --global pnpm@11.13.1
+          pnpm install --frozen-lockfile
+          node scripts/prepare-openapi-generator.mjs
+          pnpm exec vitest run "${{ matrix.test }}"
+          pnpm build
+      - name: Run native Rust suite and build Tauri with embedded assets
+        working-directory: desktop
+        run: |
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+          pnpm ipc:check
+          cargo build --locked --manifest-path src-tauri/Cargo.toml --features custom-protocol --bin powercontext-desktop
+          cargo install --locked tauri-driver --version '=2.2.0'
+      - name: Bundle a Debian package for the isolated test
+        working-directory: desktop
+        run: |
+          binary="desktop/src-tauri/target/debug/powercontext-desktop"
+          if pnpm tauri bundle --debug --ci --bundles deb; then
+            package=(src-tauri/target/debug/bundle/deb/*.deb)
+            sha256sum "${package[0]}"
+            dpkg-deb -x "${package[0]}" "$RUNNER_TEMP/qa-package"
+            binary=$(find "$RUNNER_TEMP/qa-package/usr/bin" -type f -executable -print -quit)
+            test -x "$binary"
+          else
+            echo '::warning::Package build failed, using native debug executable'
+          fi
+          echo "QA_EXECUTABLE=$binary" >> "$GITHUB_ENV"
+      - name: Exercise Tauri and WebKit under Xvfb with a fresh SQLite Server
+        timeout-minutes: 8
+        env:
+          GDK_BACKEND: x11
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WEBKIT_DISABLE_DMABUF_RENDERER: '1'
+        run: |
+          export XDG_RUNTIME_DIR
+          XDG_RUNTIME_DIR="$(mktemp -d "$RUNNER_TEMP/desktop-runtime.XXXXXX")"
+          xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- .venv/bin/python -u - <<'PY'
+          import json, os, sys, tempfile, time
+          from pathlib import Path
+          from urllib.parse import quote
+          sys.path.insert(0, "desktop/tests")
+          import installed_linux_ui as ui
+          from installed_linux_workflow import InstalledPage
+          from installed_fixture import exact_memory_text, saved_reference
+
+          pr = int(os.environ["PR_NUMBER"])
+          switcher = "//button[contains(@class, 'scope-switcher')]"
+          search = "//input[@placeholder='搜索记忆']"
+          row = "return [...document.querySelectorAll('.memory-list-row')].some(r => r.textContent.includes(arguments[0]))"
+          checked = """return [...document.querySelectorAll('[role=menuitemradio]')].some(item =>
+              item.querySelector('small')?.textContent.trim() === arguments[0] &&
+              item.getAttribute('aria-checked') === 'true')"""
+          def select(page, scope, title):
+              page.click(f"//*[@role='menuitemradio' and .//small[normalize-space(.)='{scope}']]")
+              page.wait("return document.querySelector('.scope-switcher')?.getAttribute('aria-label')?.includes(arguments[0])", [title])
+
+          def create(server, title, key):
+              response = server.post("/v1/scopes", json={"title": title, "summary": "synthetic desktop QA", "idempotency_key": key})
+              response.raise_for_status()
+              return response.json()["scope_id"]
+
+          def save(server, scope, text):
+              response = server.post("/v1/memory/remember", json={"scope_id":scope, "kind":"note", "text":text})
+              response.raise_for_status()
+              return saved_reference(response.json())
+
+          def duplicates(page, server, scope):
+              title = "ReleaseXYZ"
+              scopes = {create(server, title, f"qa3741-duplicate-{i:02d}") for i in range(51)}
+              assert len(scopes) == 51
+              params = {"query":title, "query_field":"title", "limit":50}
+              first = server.get("/v1/scopes", params=params).raise_for_status().json()
+              last = server.get("/v1/scopes", params={**params, "cursor":first["next_cursor"]}).raise_for_status().json()
+              assert len(first["items"]) == 50 and len(last["items"]) == 1
+              target = last["items"][0]["scope_id"]
+              save(server, first["items"][0]["scope_id"], "wrongspace first page")
+              save(server, target, "chosenitem second page")
+              print("51 duplicate titles seeded across two Server pages")
+              page.click(switcher)
+              query = "//input[@type='search' and @placeholder='按名称搜索记忆空间']"
+              page.type(query, title)
+              count = """return [...document.querySelectorAll('[role=menuitemradio]')].filter(
+                  r => r.querySelector('[title="ReleaseXYZ"]')).length === arguments[0]"""
+              page.wait(count, [50])
+              page.wait(checked, [scope])
+              page.click("//*[@role='menuitem' and normalize-space(.)='加载更多空间']")
+              page.wait(count, [51])
+              ids = page.observe("""return [...document.querySelectorAll('[role=menuitemradio]')].filter(
+                  r => r.querySelector('[title="ReleaseXYZ"]')).map(r => r.querySelector('small').textContent.trim())""")
+              assert set(ids) == scopes
+              select(page, target, title)
+              page.wait(row, ["chosenitem"])
+              assert not page.observe(row, ["wrongspace"])
+              page.click(switcher)
+              page.wait(checked, [target])
+              page.wait("""return document.querySelector('input[placeholder="按名称搜索记忆空间"]')?.value === ''""")
+              page.type(query, title)
+              page.element("//*[@role='menuitem' and normalize-space(.)='加载更多空间']")
+              page.wait(checked, [target])
+              print("Label for matching active space before second page:", page.observe(
+                  """return document.querySelector('[role=menu]')?.innerText.split('\\n')[0]"""))
+              page.click("//*[@role='menuitem' and normalize-space(.)='加载更多空间']")
+              page.wait("return [...document.querySelectorAll('[role=menuitemradio] small')].filter(r => r.textContent.trim()===arguments[0]).length === 1 && !document.body.innerText.includes('加载更多空间')", [target])
+              page.wait(checked, [target])
+              page.press_escape()
+              page.wait("return !document.querySelector('[role=menuitemradio]')")
+              return {"duplicatesAcrossPages": True, "exactScopeAndContent": True, "reopenedAndCheckedOnce": True}
+
+          def retry(page, server, scope):
+              other = create(server, "OtherScope", "qa3751-secondary")
+              save(server, other, "controlnote new scope")
+              original = "retryalpha latequery original text"
+              ref = save(server, scope, original)
+              path = f"/v1/scopes/{quote(scope, safe='')}/artifacts/atomic-memory/{quote(ref['artifact_id'], safe='')}"
+              revision = ref["revision"]
+              exact = f"{path}/revisions/{revision}"
+              (root/"exact").write_text(exact)
+              page.type(search, "retryalpha")
+              page.button("重试")
+              page.wait(row, [original])
+              assert (root/"search-count").read_text() == "xx"
+              print("Search timeout then same query succeeded")
+              page.click("//button[contains(@class, 'memory-list-row') and contains(., 'retryalpha')]")
+              page.element("//button[normalize-space(.)='重试']")
+              assert (root/"detail-count").read_text() == "x"
+              replacement = "retryalpha latequery replacement text"
+              changed = server.put(path, headers={"If-Match":f'"revision:{revision}"'}, json={
+                  "content":{"schema":"powercontext.atomic-memory.v1","kind":"note","text":replacement}
+              }).raise_for_status().json()
+              assert changed["revision"] > revision and changed["content"]["text"] == replacement
+              page.button("重试")
+              page.wait("return document.querySelector('.memory-detail-text')?.textContent === arguments[0]", [original])
+              assert (root/"detail-count").read_text() == "xx"
+              print("Detail timeout then exact original revision succeeded despite changed head", revision, changed["revision"])
+              page.press_escape()
+              page.wait("return !document.querySelector('.memory-detail-text')")
+              page.type(search, "latequery")
+              for _ in range(80):
+                  if (root/"held").exists():
+                      break
+                  time.sleep(0.1)
+              assert (root/"held").exists()
+              page.click(switcher)
+              select(page, other, "OtherScope")
+              page.wait(row, ["controlnote"])
+              assert not (root/"sent").exists()
+              (root/"release").touch()
+              for _ in range(40):
+                  if (root/"sent").exists():
+                      break
+                  time.sleep(0.1)
+              assert (root/"sent").exists()
+              time.sleep(1)
+              assert page.observe(row, ["controlnote"]) and not page.observe(row, ["latequery"])
+              assert page.observe("""return document.querySelector('input[placeholder="搜索记忆"]')?.value === ''""")
+              assert exact_memory_text(server, scope, ref) == original
+              return {"realTimeoutRetry": True, "exactRevisionAfterUpdate": True, "lateReplyAfterScopeSwitch": True}
+
+          def exercise(client, prefix, server, scope):
+              page = InstalledPage(client, prefix)
+              try:
+                  page.button("服务与 Agent")
+                  page.button("连接已有服务")
+                  page.type("//label[contains(., '连接名称')]//input", "Desktop installed CI service")
+                  page.type("//label[contains(., 'Server 地址')]//input", str(server.base_url).rstrip("/"))
+                  page.click("//button[@id='quick-connection-authentication']")
+                  page.click("//*[@role='option' and normalize-space(.)='明确使用未认证的本机服务']")
+                  page.button("确认并连接")
+                  page.wait("return !document.querySelector('.quick-connect-form')")
+                  page.button("记忆")
+                  page.click(switcher)
+                  select(page, scope, "Desktop installed CI")
+                  return (duplicates if pr == 3741 else retry)(page, server, scope)
+              except Exception:
+                  print("Isolated test window", page.observe("return document.body.innerText.slice(0, 1400)"))
+                  raise
+
+          # Delay only the isolated fixture's HTTP responses. Keep Rust IPC, HTTP timeouts,
+          # production WebKit assets, Server wheel and SQLite unchanged.
+          hook = """
+                  if scope["type"] == "http":
+                      import asyncio
+                      folder = Path(__QA_FOLDER__)
+                      path = scope["path"]
+                      if (folder/"exact").exists():
+                          is_detail = path == (folder/"exact").read_text()
+                          is_search = path == "/v1/memory/search"
+                          if is_search or is_detail:
+                              key = "detail" if is_detail else "search"
+                              if is_search:
+                                  original_receive = receive
+                                  event = await original_receive()
+                                  payload = json.loads(event["body"])
+                                  if payload["query"] == "latequery":
+                                      key = "late"
+                                  elif payload["query"] != "retryalpha":
+                                      key = "other"
+                                  events = [event]
+                                  async def replay():
+                                      return events.pop() if events else await original_receive()
+                                  receive = replay
+                              original_send = send
+                              async def delayed(message):
+                                  if message["type"] == "http.response.start":
+                                      counter = folder / (key + "-count")
+                                      with counter.open("a") as f:
+                                          f.write("x")
+                                      if key in {"search","detail"} and counter.read_text() == "x":
+                                          await asyncio.sleep(18)
+                                      if key == "late":
+                                          (folder/"held").touch()
+                                          for _ in range(130):
+                                              if (folder/"release").exists():
+                                                  break
+                                              await asyncio.sleep(0.1)
+                                  await original_send(message)
+                                  if key == "late" and message["type"] == "http.response.body" and not message.get("more_body"):
+                                      (folder/"sent").touch()
+                              send = delayed
+          """
+          ui.exercise_memory = exercise
+          binary = Path(os.environ["QA_EXECUTABLE"]).resolve(strict=True)
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              env = dict(os.environ)
+              for key in ("DATA", "CONFIG", "CACHE", "STATE"):
+                  env[f"XDG_{key}_HOME"] = str(root / key)
+              ui.seed_profile(root / "DATA")
+              report = {}
+              if pr == 3751:
+                  fixture = Path("desktop/tests/real_server.py")
+                  source = fixture.read_text()
+                  anchor = "        await forward_with_response_loss(app, scope, receive, send, config.get("
+                  assert source.count(anchor) == 1
+                  patched = source.replace(anchor, hook.replace("__QA_FOLDER__", repr(tmp)) + anchor)
+                  compile(patched, str(fixture), "exec")
+                  fixture.write_text(patched)
+              with ui.isolated_server() as (server, scope, digest):
+                  print("Xvfb", binary, "isolated Server wheel SHA256", digest)
+                  try:
+                      ui.run_ui(binary, env, root / "ui", report, server=server, scope=scope)
+                  finally:
+                      print(json.dumps({k: report.get(k) for k in ("stage","page","workflow","result")}))
+                  assert report["result"] == "passed" and all(report["workflow"].values())
+          PY
