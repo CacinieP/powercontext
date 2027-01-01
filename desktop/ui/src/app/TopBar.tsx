@@ -17,9 +17,11 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
 } from "react";
 import {
   Dialog,
@@ -279,6 +281,8 @@ export function TopBar({
                     language={language}
                     onState={onState}
                     onSelect={(scopeId) => {
+                      // Enter in the search input bypasses Radix's item selection.
+                      setOpen(null);
                       if (scopeId === active.scope?.scope_id) return;
                       void onSelectScope?.(active.generation, scopeId).catch(
                         (error) => onScopeError?.(error),
@@ -469,6 +473,28 @@ function ScopeMenu({
   const [error, setError] = useState<unknown>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const menuContainerRef = useRef<HTMLDivElement>(null);
+  const paginationRef = useRef<HTMLDivElement>(null);
+  const focusScopeId = useRef<string | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const keyboardNavigation = useRef(false);
+
+  function trackPointer(event: ReactPointerEvent<HTMLDivElement>) {
+    if (event.pointerType !== "mouse") return;
+    const { clientX: x, clientY: y } = event;
+    if (
+      event.type !== "pointerdown" &&
+      keyboardNavigation.current &&
+      pointer.current?.x === x &&
+      pointer.current.y === y
+    ) {
+      // WebKit can move the menu under a stationary pointer during keyboard scrolling.
+      event.preventDefault();
+      return;
+    }
+    pointer.current = { x, y };
+    keyboardNavigation.current = false;
+  }
+
   const requestIdRef = useRef(0);
   const showSearch = !preview && list;
   const trimmedQuery = searchQuery.trim();
@@ -479,6 +505,16 @@ function ScopeMenu({
     searchInputRef.current?.focus();
   }, [showSearch]);
 
+  useLayoutEffect(() => {
+    const id = focusScopeId.current;
+    if (!id) return;
+    focusScopeId.current = null;
+    const option = focusableMenuItems().find(
+      (item) => item.dataset.scopeId === id,
+    );
+    (option ?? searchInputRef.current)?.focus();
+  }, [page]);
+
   useEffect(() => {
     if (!list || preview) return;
     const reqId = ++requestIdRef.current;
@@ -488,6 +524,18 @@ function ScopeMenu({
     void desktopApi.scopes(generation, request.query, request.cursor).then(
       (next) => {
         if (!current || reqId !== requestIdRef.current) return;
+        // The last page removes the focused pager. Do not steal focus if the
+        // user moved away while the request was pending.
+        if (paginationRef.current === document.activeElement) {
+          const listed = new Set(
+            focusableMenuItems().map((item) => item.dataset.scopeId),
+          );
+          const first = next.items.find(
+            (item) => !request.cursor || !listed.has(item.scope_id),
+          );
+          if (first) focusScopeId.current = first.scope_id;
+          else searchInputRef.current?.focus();
+        }
         setPage((previous) =>
           request.cursor && previous
             ? { ...next, items: appendScopes(previous.items, next.items) }
@@ -556,7 +604,7 @@ function ScopeMenu({
     if (event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
-      if (!loading && error == null && matchItems.length === 1) {
+      if (resultsComplete && matchItems.length === 1) {
         onSelect(matchItems[0].scope_id);
         return;
       }
@@ -601,6 +649,8 @@ function ScopeMenu({
   const matchItems = scopes.map((scope) =>
     active && scope.scope_id === active.scope_id ? active : scope,
   );
+  // A matching current space may still be on a later page.
+  const resultsComplete = !!page && !nextCursor && !loading && error == null;
   const showSeparateActive = isSearching && !!active && !activeInResults;
   const choices = isSearching
     ? matchItems
@@ -621,7 +671,16 @@ function ScopeMenu({
   const isZh = language === "zh";
 
   return (
-    <div ref={menuContainerRef} onKeyDown={handleContainerKeyDown}>
+    <div
+      ref={menuContainerRef}
+      onKeyDown={handleContainerKeyDown}
+      onKeyDownCapture={() => {
+        keyboardNavigation.current = true;
+      }}
+      onPointerMoveCapture={trackPointer}
+      onPointerDownCapture={trackPointer}
+      onPointerOutCapture={trackPointer}
+    >
       {showSearch && (
         <div
           role="presentation"
@@ -672,7 +731,13 @@ function ScopeMenu({
             role="presentation"
             className="px-3 pt-1 pb-0.5 text-[11px] text-muted-foreground"
           >
-            {isZh ? "当前空间（不匹配搜索）" : "Current space (not a match)"}
+            {resultsComplete
+              ? isZh
+                ? "当前空间（不匹配搜索）"
+                : "Current space (not a match)"
+              : isZh
+                ? "当前空间"
+                : "Current space"}
           </div>
           <DropdownMenuRadioGroup
             value={active.scope_id}
@@ -682,7 +747,9 @@ function ScopeMenu({
               key={`active-${active.scope_id}`}
               value={active.scope_id}
               className="menu-item"
-              data-testid="active-nonmatching-space"
+              data-testid={
+                resultsComplete ? "active-nonmatching-space" : undefined
+              }
             >
               <span className="min-w-0">
                 <span className="block truncate" title={active.title}>
@@ -713,6 +780,7 @@ function ScopeMenu({
           <DropdownMenuRadioItem
             key={scope.scope_id}
             value={scope.scope_id}
+            data-scope-id={scope.scope_id}
             className="menu-item"
           >
             <span className="min-w-0">
@@ -745,6 +813,7 @@ function ScopeMenu({
       )}
       {(restart || nextCursor) && (
         <DropdownMenuItem
+          ref={paginationRef}
           disabled={paginationPending}
           aria-busy={paginationPending}
           onSelect={(event) => {
@@ -781,6 +850,7 @@ function ScopeMenu({
           className="menu-item"
           onSelect={(event) => {
             event.preventDefault();
+            searchInputRef.current?.focus();
             setError(null);
             setLoading(true);
             setRequest((previous) => ({

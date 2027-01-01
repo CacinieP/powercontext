@@ -16,6 +16,7 @@
 
 import {
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -30,6 +31,9 @@ import type {
   ScopePage,
 } from "../src/generated/ipc";
 import { desktopApi } from "../src/shared/ipc";
+
+// Pagination replaces a focused menu item. Exercise the real Radix focus behavior.
+vi.unmock("radix-ui");
 
 vi.mock("../src/shared/ipc", () => ({
   getFoundationInfo: vi.fn(async () => null),
@@ -196,6 +200,7 @@ test("searches beyond the first 50 spaces, disambiguates duplicate titles, and s
 });
 
 test("deduplicates pagination results, resets cursor on query edit/clear, and ignores stale query/connection responses", async () => {
+  const nextPage = deferred<ScopePage>();
   const staleQuery = deferred<ScopePage>();
   const staleConnection = deferred<ScopePage>();
   const dup = makeScope("scope-dup", "Match One");
@@ -211,7 +216,7 @@ test("deduplicates pagination results, resets cursor on query edit/clear, and ig
         return { items: [dup], next_cursor: "c2" };
       }
       if (gen === 1 && query === "new" && cursor === "c2") {
-        return { items: [dup, extra], next_cursor: null };
+        return nextPage.promise;
       }
       if (gen === 1 && query === "drop") return staleConnection.promise;
       if (gen === 2) {
@@ -249,7 +254,10 @@ test("deduplicates pagination results, resets cursor on query edit/clear, and ig
   await user.click(
     await screen.findByRole("menuitem", { name: "Load more spaces" }),
   );
+  await user.click(searchInput);
+  nextPage.resolve({ items: [dup, extra], next_cursor: null });
   expect(await screen.findByText("scope-extra")).toBeTruthy();
+  expect(document.activeElement).toBe(searchInput);
   expect(screen.getAllByText("scope-dup")).toHaveLength(1);
 
   // Late response from older query "old" must not overwrite "new" results.
@@ -321,6 +329,7 @@ test("shows empty and retryable error states separately and preserves exact-ID a
   expect(await screen.findByText("Unable to reach the Server.")).toBeTruthy();
   await user.click(screen.getByRole("menuitem", { name: "Retry" }));
   expect(await screen.findByText("scope-recovered")).toBeTruthy();
+  expect(document.activeElement).toBe(searchInput);
 
   // Clear restores normal list (query = "", cursor = null).
   await user.click(screen.getByRole("button", { name: "Clear search" }));
@@ -346,4 +355,171 @@ test("shows empty and retryable error states separately and preserves exact-ID a
     within(menu).getByRole("menuitem", { name: "Select space by ID" }),
   ).toBeTruthy();
   expect(desktopApi.scopes).not.toHaveBeenCalled();
+});
+
+test("keeps a matching current space on a later page neutral until the search is complete", async () => {
+  const current = makeScope("scope-last", "Release Assistant");
+  const first = Array.from({ length: 50 }, (_, i) =>
+    makeScope(`scope-${i}`, current.title),
+  );
+  vi.mocked(desktopApi.scopes).mockImplementation(
+    async (_gen, query, cursor) =>
+      query && cursor
+        ? { items: [current], next_cursor: null }
+        : { items: first, next_cursor: "page-2" },
+  );
+  const user = userEvent.setup();
+  render(
+    <TopBar
+      state={makeState({ activeScope: current })}
+      language="en"
+      onManageConnections={() => undefined}
+    />,
+  );
+  await user.click(
+    screen.getByRole("button", { name: /Current memory space/ }),
+  );
+  await user.type(await screen.findByRole("searchbox"), "Release");
+  const more = await screen.findByRole("menuitem", {
+    name: "Load more spaces",
+  });
+  expect(screen.queryByText("Current space (not a match)")).toBeNull();
+  expect(screen.getAllByText(current.scope_id)).toHaveLength(1);
+  await user.click(more);
+  await waitFor(() =>
+    expect(screen.queryByText("Load more spaces")).toBeNull(),
+  );
+  expect(screen.getAllByText(current.scope_id)).toHaveLength(1);
+  expect(
+    screen
+      .getByRole("menuitemradio", { name: /scope-last/ })
+      .getAttribute("aria-checked"),
+  ).toBe("true");
+});
+
+test("selecting the only match with Enter closes the menu and clears search on reopen", async () => {
+  const target = makeScope("scope-target", "Release Assistant");
+  vi.mocked(desktopApi.scopes).mockResolvedValue({
+    items: [target],
+    next_cursor: null,
+  });
+  const onSelectScope = vi.fn(async () => undefined);
+  const user = userEvent.setup();
+  render(
+    <TopBar
+      state={makeState()}
+      language="en"
+      onManageConnections={() => undefined}
+      onSelectScope={onSelectScope}
+    />,
+  );
+  const trigger = screen.getByRole("button", { name: /Current memory space/ });
+  await user.click(trigger);
+  await user.type(await screen.findByRole("searchbox"), "Release");
+  await screen.findByText(target.scope_id);
+  await user.keyboard("{Enter}");
+  expect(onSelectScope).toHaveBeenCalledWith(1, target.scope_id);
+  expect(screen.queryByRole("menu")).toBeNull();
+  await user.click(trigger);
+  expect(
+    ((await screen.findByRole("searchbox")) as HTMLInputElement).value,
+  ).toBe("");
+});
+
+test("keeps keyboard focus on the first new match when the last page replaces Load more", async () => {
+  const matches = Array.from({ length: 51 }, (_, index) =>
+    makeScope(`scope-${index + 1}`, "Release Assistant"),
+  );
+  vi.mocked(desktopApi.scopes).mockImplementation(
+    async (_gen, _query, cursor) =>
+      cursor
+        ? { items: matches.slice(50), next_cursor: null }
+        : { items: matches.slice(0, 50), next_cursor: "page-two" },
+  );
+  const user = userEvent.setup();
+  const onSelectScope = vi.fn(async () => undefined);
+  render(
+    <TopBar
+      state={makeState()}
+      language="en"
+      onManageConnections={() => undefined}
+      onSelectScope={onSelectScope}
+    />,
+  );
+  await user.click(
+    screen.getByRole("button", { name: /Current memory space/ }),
+  );
+  await user.type(await screen.findByRole("searchbox"), "Release");
+  const more = await screen.findByRole("menuitem", {
+    name: "Load more spaces",
+  });
+  // One pinned space and 50 matching names precede the pagination action.
+  await user.keyboard("{ArrowDown>52/}");
+  expect(document.activeElement).toBe(more);
+  await user.keyboard("{Enter}");
+  const target = await screen.findByRole("menuitemradio", { name: /scope-51/ });
+  expect(document.activeElement).toBe(target);
+  await user.keyboard("{Enter}");
+  expect(onSelectScope).toHaveBeenCalledWith(1, "scope-51");
+});
+
+test("retains keyboard focus when scrolling moves items under a stationary pointer and permits real movement", async () => {
+  const matches = Array.from({ length: 51 }, (_, i) =>
+    makeScope("scope-" + (i + 1), "Release Assistant"),
+  );
+  vi.mocked(desktopApi.scopes).mockImplementation(
+    async (_gen, _query, cursor) =>
+      cursor
+        ? { items: matches.slice(50), next_cursor: null }
+        : { items: matches.slice(0, 50), next_cursor: "next" },
+  );
+  const user = userEvent.setup();
+  const onSelectScope = vi.fn(async () => undefined);
+  render(
+    <TopBar
+      state={makeState()}
+      language="en"
+      onManageConnections={() => undefined}
+      onSelectScope={onSelectScope}
+    />,
+  );
+  await user.click(
+    screen.getByRole("button", { name: /Current memory space/ }),
+  );
+  const input = await screen.findByRole("searchbox");
+  await user.type(input, "Release");
+  const more = await screen.findByRole("menuitem", {
+    name: "Load more spaces",
+  });
+  function mouse(
+    element: Element,
+    type: string,
+    x: number,
+    relatedTarget?: Element,
+  ) {
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      cancelable: true,
+      clientX: x,
+      clientY: 21,
+      relatedTarget,
+    });
+    Object.defineProperty(event, "pointerType", { value: "mouse" });
+    fireEvent(element, event);
+  }
+  mouse(input, "pointermove", 13);
+  await user.keyboard("{ArrowDown>52/}");
+  expect(document.activeElement).toBe(more);
+  await user.keyboard("{Enter}");
+  const target = await screen.findByRole("menuitemradio", { name: /scope-51/ });
+  const underPointer = screen.getByRole("menuitemradio", { name: /scope-42/ });
+  const previous = screen.getByRole("menuitemradio", { name: /scope-41/ });
+  expect(document.activeElement === target).toBe(true);
+  mouse(previous, "pointerout", 13, underPointer);
+  mouse(underPointer, "pointermove", 13);
+  expect(document.activeElement === target).toBe(true);
+  mouse(underPointer, "pointermove", 14);
+  expect(document.activeElement === underPointer).toBe(true);
+  await user.click(underPointer);
+  expect(onSelectScope).toHaveBeenCalledWith(1, "scope-42");
 });

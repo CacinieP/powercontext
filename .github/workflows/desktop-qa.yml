@@ -1,4 +1,4 @@
-name: PowerContext Linux desktop keyboard pagination
+name: PowerContext keyboard and stationary pointer checks
 
 on:
   push:
@@ -28,13 +28,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ matrix.revision }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Check source revision and Server version baseline
         run: |
           git rev-parse HEAD
-          test "$(git rev-parse HEAD)" = "${{ matrix.revision }}"
+          git rm --cached .github/workflows/desktop-qa.yml
+          echo "Candidate tree for ${{ matrix.revision }}: $(git write-tree)"
+          test "$(git write-tree)" = "01b64d4258355fa0139469be5fd1ef78ee6537a9"
           git fetch --no-tags https://github.com/oceanbase/powercontext.git refs/tags/powercontext-v1.0.0:refs/tags/powercontext-v1.0.0
           test "$(git rev-parse refs/tags/powercontext-v1.0.0)" = ec97efba5f26fc972e9d8bf5027d8233acab3ca1
       - name: Install Linux desktop and WebKit test dependencies
