@@ -1,0 +1,137 @@
+name: PowerContext authenticated Dashboard browser checks
+on:
+  push:
+    branches: [qa/ob-3749-browser-38a90b14]
+permissions:
+  contents: read
+jobs:
+  browser:
+    if: github.repository == 'CacinieP/powercontext' && github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    name: PR ${{ matrix.pr }} Chromium
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {pr: 3749, sha: '38a90b14b3e6d5a6bd1711ec6e6e889db124b2f4'}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4
+        with:
+          python-version: '3.12'
+          enable-cache: false
+      - name: Prepare the PR under test
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "38a90b14b3e6d5a6bd1711ec6e6e889db124b2f4"
+          uv sync --frozen --no-dev --extra server --group website-tests
+          uv pip install 'pytest>=9,<10'
+          .venv/bin/python -m playwright install chromium
+      - name: Run a real browser against the loopback Dashboard with synthetic SQLite data
+        env:
+          CASE: ${{ matrix.pr }}
+          POWERCONTEXT_HOME: ${{ runner.temp }}/pc
+        run: |
+          .venv/bin/python -u - <<'PY'
+          import asyncio
+          import base64
+          import io
+          import socket
+          import tempfile
+          import zipfile
+          from pathlib import Path
+          from urllib.parse import urlencode, urlparse, parse_qs
+
+          from playwright.async_api import async_playwright, expect
+          import uvicorn
+          from tests.e2e.test_access_control_regressions import _scope
+          import os
+          N=int(os.environ["CASE"])
+          from contextlib import asynccontextmanager
+          from secrets import token_urlsafe
+          import httpx
+          from powercontext.server.factory import create_server_app
+          from powercontext.server.settings import ServerSettings
+
+          @asynccontextmanager
+          async def authenticated(root):
+              token = token_urlsafe(36)
+              settings = ServerSettings(workspace=root, database={"kind":"sqlite","url":f"sqlite+aiosqlite:///{root/'test.db'}"},
+                  runtime={"artifact_processing_families":[]},auth={"enabled":True,"token":token},
+                  access={"mode":"enforced"},dashboard={"enabled":True},mcp={"enabled":False})
+              app = create_server_app(settings=settings)
+              async with app.router.lifespan_context(app), httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
+                      base_url='http://testserver', headers={'Authorization':'Bearer '+token}) as client:
+                  yield app, client, token
+
+          async def test(root):
+              async with authenticated(root) as (app, client, token):
+                  scope = await _scope(client)
+                  async def remember(text):
+                      res = await client.post("/v1/memory/remember", json=dict(scope_id=scope,kind="constraint",text=text))
+                      assert res.status_code == 200, res.status_code
+                      return res.json()["records"][0]["artifact"]["artifact_id"]
+                  artifact=await remember("This project requires Python 3.11.\r\n用于本地测试。")
+                  other=await remember("This project requires Python 3.12.\n用于本地测试。")
+                  with socket.socket() as sock:
+                      sock.bind(("127.0.0.1", 0))
+                      base = "http://127.0.0.1:" + str(sock.getsockname()[1])
+                      uv = uvicorn.Server(uvicorn.Config(app, lifespan="off", log_level="warning", access_log=False))
+                      process = asyncio.create_task(uv.serve(sockets=[sock]))
+                      try:
+                          while not uv.started:
+                              if process.done():
+                                  await process
+                                  raise RuntimeError("server failed")
+                              await asyncio.sleep(0.05)
+                          async with async_playwright() as pw:
+                              browser = await pw.chromium.launch()
+                              try:
+                                  ctx = await browser.new_context(accept_downloads=True, viewport={"width":1440, "height":1100})
+                                  await ctx.add_cookies([dict(name="powercontext_dashboard_token", value=token, url=base)])
+                                  page = await ctx.new_page()
+                                  page.set_default_timeout(12000)
+                                  loc = page.locator
+                                  params = dict(scope=scope,lang="en")
+                                  if N!=3746:
+                                      params.update(artifact=artifact,revision=1)
+                                  url = base + ("/dashboard/context-preview?" if N==3746 else "/dashboard/notes?") + urlencode(params)
+                                  resp = await page.goto(url)
+                                  assert resp.status==200 and await page.evaluate("typeof htmx !== 'undefined'")
+                                  for width in (1440, 390):
+                                      await page.set_viewport_size({"width":width,"height":1000})
+                                      await ctx.add_cookies([dict(name="powercontext_dashboard_token", value=token, url=base)])
+                                      await page.goto(url)
+                                      find=loc("[data-similar-find]:visible")
+                                      await find.click()
+                                      compare=loc("[data-similar-list]:visible button").first
+                                      await compare.click()
+                                      await expect(loc("[data-similar-diff-body]:visible tr").first).to_be_visible()
+                                      assert await loc("[data-similar-list] a").count()>=1
+                                      marks=await loc("[data-similar-diff-body]:visible tr td:first-child").all_text_contents()
+                                      print("width",width,"markers",marks)
+                                      assert "- CRLF" in marks and "+ LF" in marks
+                                      await ctx.clear_cookies()
+                                      async with page.expect_response(lambda r: "/dashboard/notes/similar?" in r.url) as response:
+                                          await find.click()
+                                      status=(await response.value).status
+                                      assert status==401, status
+                                      await expect(loc("[data-similar-list] a")).to_have_count(0)
+                                      await expect(loc("[data-similar-diff-body] tr")).to_have_count(0)
+                                      await expect(loc("[data-similar-compare]:visible")).to_have_count(0)
+                                      assert await loc("[data-similar-memories]").count()==2
+                                      print("Found and compared two memories. Cookie removal produced 401 and cleared both layouts")
+                                  print("PASS browser",browser.version,"PR",N)
+                              finally:
+                                  await browser.close()
+                      finally:
+                          uv.should_exit = True
+                          await process
+
+          with tempfile.TemporaryDirectory() as tmp:
+              asyncio.run(test(Path(tmp)))
+          PY
