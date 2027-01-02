@@ -85,8 +85,6 @@ jobs:
                       async def capture(index):
                           await app.state.application.sources.for_scope(scope).capture(CaptureSource(source_id=str(index),content="fixture",metadata={}))
                       await capture(10)
-                      await capture(11)
-                      await capture(9)
                   with socket.socket() as sock:
                       sock.bind(("127.0.0.1", 0))
                       base = "http://127.0.0.1:" + str(sock.getsockname()[1])
@@ -128,6 +126,7 @@ jobs:
                                       target=loc("[data-batch-target]")
                                       await expect(target).to_be_visible()
                                       before=int(await target.inner_text())
+                                      assert before==3, before
                                       await capture(12)
                                       await refresh.click()
                                       await expect(loc("[data-batch-head]")).to_have_text(str(before+1))
@@ -158,8 +157,8 @@ jobs:
                                       await expect(loc(".memory-search-mode")).to_have_count(0)
                                       await check("03-cleared",before+2)
                                       await capture(14)
-                                      await loc('a.nav-link[href*="note_state=forgotten"]').click()
-                                      await expect(loc('a.nav-link.active[href*="note_state=forgotten"]')).to_be_visible()
+                                      await loc('#notes-browser .nav-pills a.nav-link[href*="note_state=forgotten"]').click()
+                                      await expect(loc('#notes-browser .nav-pills a.nav-link.active[href*="note_state=forgotten"]')).to_be_visible()
                                       await check("04-forgotten",before+3)
                                       await page.reload()
                                       await expect(track).to_be_enabled()
